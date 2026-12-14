@@ -1,0 +1,19 @@
+name: Bug Report
+description: Report an issue in AgentBus
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: Python Version & OS
+      placeholder: e.g. agent-bus 0.1.0, Python 3.12 on Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Include the MCP client(s) or CLI command and exact error message.
+    validations:
+      required: true

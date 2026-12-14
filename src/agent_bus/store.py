@@ -1,0 +1,967 @@
+"""SQLite WAL state engine + workspace zone overlap & markdown mirrors for AgentBus."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+VALID_TASK_STATUSES = ("open", "in_progress", "in_review", "blocked", "done", "cancelled")
+VALID_PRIORITIES = ("low", "medium", "high", "urgent")
+VALID_CLAIM_MODES = ("exclusive", "shared")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime | None = None) -> str:
+    return (dt or _utc_now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(val: str) -> datetime | None:
+    try:
+        return datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def norm_path_pattern(raw: str) -> str:
+    """Normalize a repo-relative path or glob pattern using forward slashes."""
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    return cleaned or "."
+
+
+def _glob_stem(pattern: str) -> str:
+    """Return the fixed directory/file prefix before the first wildcard token."""
+    parts = pattern.split("/")
+    prefix: list[str] = []
+    for part in parts:
+        if any(ch in part for ch in ("*", "?", "[")):
+            break
+        prefix.append(part)
+    return "/".join(prefix)
+
+
+def paths_overlap(pattern_a: str, pattern_b: str) -> bool:
+    """Determine if two repo-relative paths or glob patterns can refer to overlapping files."""
+    a = norm_path_pattern(pattern_a)
+    b = norm_path_pattern(pattern_b)
+    if a == "." or b == "." or a == b:
+        return True
+    if fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
+        return True
+
+    stem_a = _glob_stem(a)
+    stem_b = _glob_stem(b)
+    if not stem_a or not stem_b:
+        # Top-level wildcard such as `*.py` could overlap top-level or nested files
+        return True
+    if stem_a == stem_b:
+        return True
+    if stem_a.startswith(stem_b + "/") or stem_b.startswith(stem_a + "/"):
+        return True
+    # Also handle `src/**` vs `src/api/auth.py`
+    base_a = a.rstrip("/*")
+    base_b = b.rstrip("/*")
+    if base_a and base_b and (
+        base_a == base_b
+        or base_a.startswith(base_b + "/")
+        or base_b.startswith(base_a + "/")
+    ):
+        return True
+    return False
+
+
+class AgentBusStore:
+    """Thread- and multi-process-safe SQLite WAL mediator store for a repository."""
+
+    def __init__(self, repo_dir: Path, sync_markdown: bool = True) -> None:
+        self.repo_dir = Path(repo_dir).resolve()
+        self.bus_dir = self.repo_dir / ".agentbus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.bus_dir / "bus.db"
+        self.sync_markdown = sync_markdown
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            self._init_schema()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT;")
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agents (
+                    agent_id TEXT PRIMARY KEY,
+                    client TEXT NOT NULL DEFAULT 'unknown',
+                    account_label TEXT NOT NULL DEFAULT '',
+                    branch TEXT NOT NULL DEFAULT '',
+                    capabilities TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'online',
+                    working_on TEXT NOT NULL DEFAULT '',
+                    current_task_id TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    registered_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tasks (
+                    task_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    priority TEXT NOT NULL DEFAULT 'medium',
+                    created_by TEXT NOT NULL,
+                    assigned_to TEXT NOT NULL DEFAULT 'unassigned',
+                    claimed_by TEXT NOT NULL DEFAULT '',
+                    paths TEXT NOT NULL DEFAULT '[]',
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    acceptance_criteria TEXT NOT NULL DEFAULT '',
+                    blocker TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS path_claims (
+                    claim_id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    path_pattern TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'exclusive',
+                    reason TEXT NOT NULL DEFAULT '',
+                    claimed_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    message_id TEXT PRIMARY KEY,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    priority TEXT NOT NULL DEFAULT 'normal',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS message_acks (
+                    message_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    acked_at TEXT NOT NULL,
+                    PRIMARY KEY (message_id, agent_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS memory_entries (
+                    mem_key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'general',
+                    author TEXT NOT NULL DEFAULT 'system',
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS changelog (
+                    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    files TEXT NOT NULL DEFAULT '[]',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def _purge_expired_claims(self, conn: sqlite3.Connection) -> None:
+        now_s = _iso()
+        conn.execute("DELETE FROM path_claims WHERE expires_at <= ?", (now_s,))
+
+    def _row_to_agent(self, row: sqlite3.Row) -> dict[str, Any]:
+        last_seen = _parse_iso(row["last_seen_at"])
+        stale = bool(last_seen and (_utc_now() - last_seen) > timedelta(minutes=15))
+        return {
+            "agentId": row["agent_id"],
+            "client": row["client"],
+            "accountLabel": row["account_label"],
+            "branch": row["branch"],
+            "capabilities": json.loads(row["capabilities"]),
+            "status": "stale" if stale and row["status"] != "offline" else row["status"],
+            "workingOn": row["working_on"],
+            "currentTaskId": row["current_task_id"],
+            "note": row["note"],
+            "registeredAt": row["registered_at"],
+            "lastSeenAt": row["last_seen_at"],
+        }
+
+    def _row_to_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "taskId": row["task_id"],
+            "title": row["title"],
+            "description": row["description"],
+            "status": row["status"],
+            "priority": row["priority"],
+            "createdBy": row["created_by"],
+            "assignedTo": row["assigned_to"],
+            "claimedBy": row["claimed_by"],
+            "paths": json.loads(row["paths"]),
+            "tags": json.loads(row["tags"]),
+            "acceptanceCriteria": row["acceptance_criteria"],
+            "blocker": row["blocker"],
+            "summary": row["summary"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def _sync_markdown_mirrors(self) -> None:
+        if not self.sync_markdown:
+            return
+        snap = self.snapshot(changelog_limit=40, message_limit=20)
+
+        # MEMORY.md
+        mem_lines = [f"# AgentBus Shared Memory (`{self.repo_dir.name}`)", ""]
+        if not snap["memory"]:
+            mem_lines.append("_No shared memory entries recorded yet._")
+        else:
+            for item in snap["memory"]:
+                tags_s = f" `{', '.join(item['tags'])}`" if item["tags"] else ""
+                mem_lines.append(
+                    f"- **[{item['category']}] `{item['key']}`**{tags_s} _(by `{item['author']}`, {item['updatedAt']})_: {item['value']}"
+                )
+        (self.bus_dir / "MEMORY.md").write_text("\n".join(mem_lines) + "\n", encoding="utf-8")
+
+        # AGENTBUS_CHANGELOG.md
+        ch_lines = [f"# AgentBus Changelog (`{self.repo_dir.name}`)", ""]
+        if not snap["changelog"]:
+            ch_lines.append("_No changelog events recorded yet._")
+        else:
+            for ev in snap["changelog"]:
+                files_s = f" | files: `{', '.join(ev['files'])}`" if ev["files"] else ""
+                task_s = f" | task: `{ev['taskId']}`" if ev["taskId"] else ""
+                ch_lines.append(
+                    f"- `{ev['createdAt']}` **`{ev['agentId']}`** `{ev['action']}` — {ev['summary']}{task_s}{files_s}"
+                )
+        (self.bus_dir / "AGENTBUS_CHANGELOG.md").write_text("\n".join(ch_lines) + "\n", encoding="utf-8")
+
+        # WORKSPACE_MAP.md
+        wm_lines = [
+            f"# AgentBus Workspace & Task Map (`{self.repo_dir.name}`)",
+            "",
+            "## Active Agents",
+        ]
+        if not snap["agents"]:
+            wm_lines.append("_No agents registered yet._")
+        else:
+            for a in snap["agents"]:
+                acct = f" ({a['accountLabel']})" if a["accountLabel"] else ""
+                work = f" — working on: {a['workingOn']}" if a["workingOn"] else ""
+                wm_lines.append(f"- **`{a['agentId']}`** [{a['client']}{acct}] `{a['status']}`{work}")
+
+        wm_lines.extend(["", "## Path Locks / Zones"])
+        if not snap["pathClaims"]:
+            wm_lines.append("_No active path claims._")
+        else:
+            for c in snap["pathClaims"]:
+                wm_lines.append(
+                    f"- `{c['pathPattern']}` -> **`{c['agentId']}`** ({c['mode']}, until `{c['expiresAt']}`)"
+                )
+
+        wm_lines.extend(["", "## Tasks"])
+        if not snap["tasks"]:
+            wm_lines.append("_No tasks on board._")
+        else:
+            for t in snap["tasks"]:
+                owner = t["claimedBy"] or t["assignedTo"]
+                wm_lines.append(
+                    f"- `{t['taskId']}` [{t['status']} / {t['priority']}] **{t['title']}** (owner: `{owner}`)"
+                )
+        (self.bus_dir / "WORKSPACE_MAP.md").write_text("\n".join(wm_lines) + "\n", encoding="utf-8")
+
+    # ── Agents ──────────────────────────────────────────────────────────────
+
+    def register_agent(
+        self,
+        *,
+        agent_id: str,
+        client: str = "unknown",
+        account_label: str = "",
+        branch: str = "",
+        capabilities: list[str] | None = None,
+        status: str = "online",
+        working_on: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        aid = agent_id.strip()
+        if not aid:
+            raise ValueError("agent_id is required")
+        now = _iso()
+        caps_json = json.dumps(capabilities or [])
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT registered_at, current_task_id FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+            reg_at = existing["registered_at"] if existing else now
+            cur_task = existing["current_task_id"] if existing else ""
+            conn.execute(
+                """
+                INSERT INTO agents (agent_id, client, account_label, branch, capabilities, status, working_on, current_task_id, note, registered_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    client = excluded.client,
+                    account_label = CASE WHEN excluded.account_label != '' THEN excluded.account_label ELSE agents.account_label END,
+                    branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE agents.branch END,
+                    capabilities = CASE WHEN excluded.capabilities != '[]' THEN excluded.capabilities ELSE agents.capabilities END,
+                    status = excluded.status,
+                    working_on = CASE WHEN excluded.working_on != '' THEN excluded.working_on ELSE agents.working_on END,
+                    note = CASE WHEN excluded.note != '' THEN excluded.note ELSE agents.note END,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (aid, client, account_label, branch, caps_json, status, working_on, cur_task, note, reg_at, now),
+            )
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+        self._sync_markdown_mirrors()
+        return self._row_to_agent(row)
+
+    def heartbeat(
+        self,
+        *,
+        agent_id: str,
+        status: str | None = None,
+        working_on: str | None = None,
+        current_task_id: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any]:
+        now = _iso()
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO agents (agent_id, client, status, working_on, current_task_id, branch, registered_at, last_seen_at)
+                    VALUES (?, 'unknown', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (agent_id, status or "online", working_on or "", current_task_id or "", branch or "", now, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE agents SET
+                        status = COALESCE(?, status),
+                        working_on = COALESCE(?, working_on),
+                        current_task_id = COALESCE(?, current_task_id),
+                        branch = COALESCE(?, branch),
+                        last_seen_at = ?
+                    WHERE agent_id = ?
+                    """,
+                    (status, working_on, current_task_id, branch, now, agent_id),
+                )
+            updated = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        self._sync_markdown_mirrors()
+        return self._row_to_agent(updated)
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM agents ORDER BY last_seen_at DESC").fetchall()
+        return [self._row_to_agent(r) for r in rows]
+
+    # ── Tasks ───────────────────────────────────────────────────────────────
+
+    def create_task(
+        self,
+        *,
+        title: str,
+        created_by: str,
+        description: str = "",
+        assigned_to: str = "unassigned",
+        priority: str = "medium",
+        paths: list[str] | None = None,
+        tags: list[str] | None = None,
+        acceptance_criteria: str = "",
+    ) -> dict[str, Any]:
+        if not title.strip():
+            raise ValueError("title is required")
+        prio = priority if priority in VALID_PRIORITIES else "medium"
+        task_id = f"T-{uuid.uuid4().hex[:8]}"
+        now = _iso()
+        normed_paths = [norm_path_pattern(p) for p in (paths or []) if p.strip()]
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (task_id, title, description, status, priority, created_by, assigned_to, claimed_by, paths, tags, acceptance_criteria, created_at, updated_at)
+                VALUES (?, ?, ?, 'open', ?, ?, ?, '', ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    title.strip(),
+                    description.strip(),
+                    prio,
+                    created_by.strip() or "unknown",
+                    assigned_to.strip() or "unassigned",
+                    json.dumps(normed_paths),
+                    json.dumps(tags or []),
+                    acceptance_criteria.strip(),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.create', ?, ?, ?, ?)",
+                (created_by.strip() or "unknown", f"Created task '{title.strip()}' -> {assigned_to}", json.dumps(normed_paths), task_id, now),
+            )
+            if assigned_to and assigned_to not in {"unassigned", "any", created_by}:
+                conn.execute(
+                    "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        f"M-{uuid.uuid4().hex[:8]}",
+                        created_by.strip() or "unknown",
+                        assigned_to.strip(),
+                        f"New task assigned: {title.strip()}",
+                        description.strip() or f"Task {task_id} assigned to you.",
+                        task_id,
+                        "high" if prio in {"high", "urgent"} else "normal",
+                        now,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        self._sync_markdown_mirrors()
+        return self._row_to_task(row)
+
+    def claim_task(self, *, task_id: str, agent_id: str) -> dict[str, Any]:
+        now = _iso()
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Task not found: {task_id}")
+            if row["status"] in {"done", "cancelled"}:
+                raise ValueError(f"Cannot claim task {task_id} in status '{row['status']}'")
+            if row["claimed_by"] and row["claimed_by"] != agent_id and row["status"] == "in_progress":
+                raise RuntimeError(f"Task {task_id} is already claimed and in_progress by '{row['claimed_by']}'")
+            conn.execute(
+                """
+                UPDATE tasks SET status = 'in_progress', claimed_by = ?, assigned_to = ?, updated_at = ?
+                WHERE task_id = ? AND (claimed_by = '' OR claimed_by = ? OR status != 'in_progress')
+                """,
+                (agent_id, agent_id, now, task_id, agent_id),
+            )
+            conn.execute(
+                "UPDATE agents SET current_task_id = ?, status = 'working', working_on = ?, last_seen_at = ? WHERE agent_id = ?",
+                (task_id, row["title"], now, agent_id),
+            )
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.claim', ?, ?, ?, ?)",
+                (agent_id, f"Claimed task '{row['title']}'", row["paths"], task_id, now),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        self._sync_markdown_mirrors()
+        return self._row_to_task(updated)
+
+    def delegate_task(self, *, task_id: str, from_agent: str, to_agent: str, handoff_note: str = "") -> dict[str, Any]:
+        now = _iso()
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Task not found: {task_id}")
+            new_status = "open" if row["status"] == "in_progress" else row["status"]
+            conn.execute(
+                "UPDATE tasks SET assigned_to = ?, claimed_by = '', status = ?, updated_at = ? WHERE task_id = ?",
+                (to_agent, new_status, now, task_id),
+            )
+            conn.execute(
+                "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'high', ?)",
+                (
+                    f"M-{uuid.uuid4().hex[:8]}",
+                    from_agent,
+                    to_agent,
+                    f"Task handoff ({task_id}): {row['title']}",
+                    handoff_note or f"{from_agent} handed off task {task_id} to you.",
+                    task_id,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.delegate', ?, ?, ?, ?)",
+                (from_agent, f"Delegated '{row['title']}' to {to_agent}", row["paths"], task_id, now),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        self._sync_markdown_mirrors()
+        return self._row_to_task(updated)
+
+    def update_task(
+        self,
+        *,
+        task_id: str,
+        agent_id: str,
+        status: str | None = None,
+        summary: str | None = None,
+        files_changed: list[str] | None = None,
+        blocker: str | None = None,
+        release_claims: bool = False,
+    ) -> dict[str, Any]:
+        if status is not None and status not in VALID_TASK_STATUSES:
+            raise ValueError(f"Invalid status '{status}'. Expected one of {VALID_TASK_STATUSES}")
+        now = _iso()
+        normed_files = [norm_path_pattern(f) for f in (files_changed or []) if f.strip()]
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Task not found: {task_id}")
+            new_status = status or row["status"]
+            conn.execute(
+                """
+                UPDATE tasks SET
+                    status = ?,
+                    summary = COALESCE(?, summary),
+                    blocker = COALESCE(?, blocker),
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (new_status, summary, blocker, now, task_id),
+            )
+            if new_status in {"done", "cancelled"}:
+                conn.execute(
+                    "UPDATE agents SET current_task_id = '', status = 'online', working_on = '', last_seen_at = ? WHERE agent_id = ? AND current_task_id = ?",
+                    (now, agent_id, task_id),
+                )
+            if release_claims:
+                conn.execute("DELETE FROM path_claims WHERE agent_id = ?", (agent_id,))
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    agent_id,
+                    f"task.{new_status}",
+                    summary or f"Updated task '{row['title']}' -> {new_status}",
+                    json.dumps(normed_files or json.loads(row["paths"])),
+                    task_id,
+                    now,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        self._sync_markdown_mirrors()
+        return self._row_to_task(updated)
+
+    def list_tasks(self, *, status: str = "", assigned_to: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        query = "SELECT * FROM tasks WHERE 1=1"
+        args: list[Any] = []
+        if status:
+            query += " AND status = ?"
+            args.append(status)
+        if assigned_to:
+            query += " AND (assigned_to = ? OR claimed_by = ?)"
+            args.extend([assigned_to, assigned_to])
+        query += " ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, updated_at DESC LIMIT ?"
+        args.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(query, args).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    # ── Path Locks / Workspace Zones ────────────────────────────────────────
+
+    def claim_paths(
+        self,
+        *,
+        agent_id: str,
+        paths: list[str],
+        mode: str = "exclusive",
+        ttl_minutes: int = 30,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        if mode not in VALID_CLAIM_MODES:
+            raise ValueError(f"mode must be one of {VALID_CLAIM_MODES}")
+        cleaned = [norm_path_pattern(p) for p in paths if p.strip()]
+        if not cleaned:
+            raise ValueError("At least one path or glob pattern is required")
+
+        now_dt = _utc_now()
+        now_s = _iso(now_dt)
+        exp_s = _iso(now_dt + timedelta(minutes=max(1, ttl_minutes)))
+
+        with self._write_tx() as conn:
+            self._purge_expired_claims(conn)
+            existing = conn.execute("SELECT * FROM path_claims").fetchall()
+            conflicts: list[dict[str, Any]] = []
+            for p in cleaned:
+                for ex in existing:
+                    if ex["agent_id"] == agent_id:
+                        continue
+                    if ex["mode"] == "shared" and mode == "shared":
+                        continue
+                    if paths_overlap(p, ex["path_pattern"]):
+                        conflicts.append(
+                            {
+                                "requestedPath": p,
+                                "heldPath": ex["path_pattern"],
+                                "heldBy": ex["agent_id"],
+                                "mode": ex["mode"],
+                                "reason": ex["reason"],
+                                "expiresAt": ex["expires_at"],
+                            }
+                        )
+            if conflicts:
+                return {"granted": False, "conflicts": conflicts}
+
+            granted: list[dict[str, Any]] = []
+            for p in cleaned:
+                conn.execute(
+                    "DELETE FROM path_claims WHERE agent_id = ? AND path_pattern = ?",
+                    (agent_id, p),
+                )
+                cid = f"C-{uuid.uuid4().hex[:8]}"
+                conn.execute(
+                    """
+                    INSERT INTO path_claims (claim_id, agent_id, path_pattern, mode, reason, claimed_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, agent_id, p, mode, reason, now_s, exp_s),
+                )
+                granted.append(
+                    {
+                        "claimId": cid,
+                        "agentId": agent_id,
+                        "pathPattern": p,
+                        "mode": mode,
+                        "reason": reason,
+                        "expiresAt": exp_s,
+                    }
+                )
+        self._sync_markdown_mirrors()
+        return {"granted": True, "claims": granted, "conflicts": []}
+
+    def release_paths(self, *, agent_id: str, paths: list[str] | None = None) -> dict[str, Any]:
+        with self._write_tx() as conn:
+            if paths:
+                cleaned = [norm_path_pattern(p) for p in paths if p.strip()]
+                removed = 0
+                for p in cleaned:
+                    cur = conn.execute(
+                        "DELETE FROM path_claims WHERE agent_id = ? AND path_pattern = ?",
+                        (agent_id, p),
+                    )
+                    removed += cur.rowcount
+            else:
+                cur = conn.execute("DELETE FROM path_claims WHERE agent_id = ?", (agent_id,))
+                removed = cur.rowcount
+        self._sync_markdown_mirrors()
+        return {"agentId": agent_id, "releasedCount": removed}
+
+    def check_paths(self, *, paths: list[str], requester: str = "") -> dict[str, Any]:
+        cleaned = [norm_path_pattern(p) for p in paths if p.strip()]
+        with self._write_tx() as conn:
+            self._purge_expired_claims(conn)
+            claims = conn.execute("SELECT * FROM path_claims").fetchall()
+        overlaps: list[dict[str, Any]] = []
+        for p in cleaned:
+            for c in claims:
+                if requester and c["agent_id"] == requester:
+                    continue
+                if paths_overlap(p, c["path_pattern"]):
+                    overlaps.append(
+                        {
+                            "path": p,
+                            "heldPath": c["path_pattern"],
+                            "heldBy": c["agent_id"],
+                            "mode": c["mode"],
+                            "reason": c["reason"],
+                            "expiresAt": c["expires_at"],
+                        }
+                    )
+        return {"clear": len(overlaps) == 0, "overlaps": overlaps}
+
+    # ── Messages ────────────────────────────────────────────────────────────
+
+    def send_message(
+        self,
+        *,
+        from_agent: str,
+        to_agent: str = "all",
+        body: str,
+        subject: str = "",
+        task_id: str = "",
+        priority: str = "normal",
+    ) -> dict[str, Any]:
+        if not body.strip():
+            raise ValueError("body is required")
+        mid = f"M-{uuid.uuid4().hex[:8]}"
+        now = _iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mid, from_agent.strip() or "unknown", to_agent.strip() or "all", subject.strip(), body.strip(), task_id.strip(), priority, now),
+            )
+        return {
+            "messageId": mid,
+            "fromAgent": from_agent.strip() or "unknown",
+            "toAgent": to_agent.strip() or "all",
+            "subject": subject.strip(),
+            "body": body.strip(),
+            "taskId": task_id.strip(),
+            "priority": priority,
+            "createdAt": now,
+        }
+
+    def read_inbox(self, *, agent_id: str, unread_only: bool = True, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT m.*, a.acked_at IS NOT NULL AS is_acked
+                FROM messages m
+                LEFT JOIN message_acks a
+                  ON m.message_id = a.message_id AND a.agent_id = ?
+                WHERE (m.to_agent = ? OR m.to_agent = 'all')
+                  AND m.from_agent != ?
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                (agent_id, agent_id, agent_id, max(1, limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            acked = bool(r["is_acked"])
+            if unread_only and acked:
+                continue
+            out.append(
+                {
+                    "messageId": r["message_id"],
+                    "fromAgent": r["from_agent"],
+                    "toAgent": r["to_agent"],
+                    "subject": r["subject"],
+                    "body": r["body"],
+                    "taskId": r["task_id"],
+                    "priority": r["priority"],
+                    "acked": acked,
+                    "createdAt": r["created_at"],
+                }
+            )
+        return out
+
+    def ack_messages(self, *, agent_id: str, message_ids: list[str]) -> dict[str, Any]:
+        now = _iso()
+        count = 0
+        with self._write_tx() as conn:
+            for mid in message_ids:
+                if not mid.strip():
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_acks (message_id, agent_id, acked_at) VALUES (?, ?, ?)",
+                    (mid.strip(), agent_id, now),
+                )
+                count += 1
+        return {"agentId": agent_id, "ackedCount": count}
+
+    # ── Memory & Changelog ──────────────────────────────────────────────────
+
+    def set_memory(
+        self,
+        *,
+        key: str,
+        value: str,
+        category: str = "decision",
+        author: str = "system",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        k = key.strip()
+        if not k:
+            raise ValueError("key is required")
+        now = _iso()
+        tags_json = json.dumps(tags or [])
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_entries (mem_key, value, category, author, tags, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mem_key) DO UPDATE SET
+                    value = excluded.value,
+                    category = excluded.category,
+                    author = excluded.author,
+                    tags = excluded.tags,
+                    updated_at = excluded.updated_at
+                """,
+                (k, value, category, author, tags_json, now),
+            )
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'memory.set', ?, '[]', '', ?)",
+                (author, f"Updated memory [{category}] {k}", now),
+            )
+        self._sync_markdown_mirrors()
+        return {"key": k, "value": value, "category": category, "author": author, "tags": tags or [], "updatedAt": now}
+
+    def search_memory(self, *, query: str = "", category: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        q = f"%{query.strip().lower()}%"
+        sql = "SELECT * FROM memory_entries WHERE (LOWER(mem_key) LIKE ? OR LOWER(value) LIKE ? OR LOWER(tags) LIKE ?)"
+        args: list[Any] = [q, q, q]
+        if category:
+            sql += " AND category = ?"
+            args.append(category)
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        args.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [
+            {
+                "key": r["mem_key"],
+                "value": r["value"],
+                "category": r["category"],
+                "author": r["author"],
+                "tags": json.loads(r["tags"]),
+                "updatedAt": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def append_changelog(
+        self,
+        *,
+        agent_id: str,
+        action: str,
+        summary: str,
+        files: list[str] | None = None,
+        task_id: str = "",
+    ) -> dict[str, Any]:
+        now = _iso()
+        normed = [norm_path_pattern(f) for f in (files or []) if f.strip()]
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (agent_id, action, summary, json.dumps(normed), task_id, now),
+            )
+            entry_id = cur.lastrowid
+        self._sync_markdown_mirrors()
+        return {
+            "entryId": entry_id,
+            "agentId": agent_id,
+            "action": action,
+            "summary": summary,
+            "files": normed,
+            "taskId": task_id,
+            "createdAt": now,
+        }
+
+    def recent_changelog(self, *, limit: int = 30, agent_id: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT * FROM changelog"
+        args: list[Any] = []
+        if agent_id:
+            sql += " WHERE agent_id = ?"
+            args.append(agent_id)
+        sql += " ORDER BY entry_id DESC LIMIT ?"
+        args.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [
+            {
+                "entryId": r["entry_id"],
+                "agentId": r["agent_id"],
+                "action": r["action"],
+                "summary": r["summary"],
+                "files": json.loads(r["files"]),
+                "taskId": r["task_id"],
+                "createdAt": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    # ── Briefing & Snapshot ─────────────────────────────────────────────────
+
+    def repo_briefing(self, *, agent_id: str = "") -> dict[str, Any]:
+        with self._write_tx() as conn:
+            self._purge_expired_claims(conn)
+            claims = conn.execute("SELECT * FROM path_claims ORDER BY expires_at ASC").fetchall()
+        agents = self.list_agents()
+        open_tasks = [t for t in self.list_tasks(limit=200) if t["status"] not in {"done", "cancelled"}]
+        inbox = self.read_inbox(agent_id=agent_id, unread_only=True, limit=30) if agent_id else []
+        memory = self.search_memory(limit=25)
+        recent = self.recent_changelog(limit=20)
+        return {
+            "repo": str(self.repo_dir),
+            "agents": agents,
+            "pathClaims": [
+                {
+                    "claimId": c["claim_id"],
+                    "agentId": c["agent_id"],
+                    "pathPattern": c["path_pattern"],
+                    "mode": c["mode"],
+                    "reason": c["reason"],
+                    "expiresAt": c["expires_at"],
+                }
+                for c in claims
+            ],
+            "activeTasks": open_tasks,
+            "myUnreadInbox": inbox,
+            "sharedMemory": memory,
+            "recentChangelog": recent,
+        }
+
+    def snapshot(self, *, changelog_limit: int = 50, message_limit: int = 50) -> dict[str, Any]:
+        with self._write_tx() as conn:
+            self._purge_expired_claims(conn)
+            claims = conn.execute("SELECT * FROM path_claims ORDER BY claimed_at DESC").fetchall()
+            msgs = conn.execute("SELECT * FROM messages ORDER BY created_at DESC LIMIT ?", (message_limit,)).fetchall()
+        return {
+            "repo": str(self.repo_dir),
+            "repoName": self.repo_dir.name,
+            "generatedAt": _iso(),
+            "agents": self.list_agents(),
+            "tasks": self.list_tasks(limit=200),
+            "pathClaims": [
+                {
+                    "claimId": c["claim_id"],
+                    "agentId": c["agent_id"],
+                    "pathPattern": c["path_pattern"],
+                    "mode": c["mode"],
+                    "reason": c["reason"],
+                    "claimedAt": c["claimed_at"],
+                    "expiresAt": c["expires_at"],
+                }
+                for c in claims
+            ],
+            "messages": [
+                {
+                    "messageId": m["message_id"],
+                    "fromAgent": m["from_agent"],
+                    "toAgent": m["to_agent"],
+                    "subject": m["subject"],
+                    "body": m["body"],
+                    "taskId": m["task_id"],
+                    "priority": m["priority"],
+                    "createdAt": m["created_at"],
+                }
+                for m in msgs
+            ],
+            "memory": self.search_memory(limit=100),
+            "changelog": self.recent_changelog(limit=changelog_limit),
+        }

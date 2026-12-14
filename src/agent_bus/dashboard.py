@@ -1,0 +1,353 @@
+"""Zero-dependency live Mission Control Web Dashboard HTML generator for AgentBus."""
+
+from __future__ import annotations
+
+import json
+
+
+def render_dashboard_html(session_token: str) -> str:
+    """Render the self-contained live web UI with embedded session token for same-origin API calls."""
+    token_js = json.dumps(session_token)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentBus — Live Multi-Agent Mediator</title>
+<style>
+  :root {{
+    --bg: #0b1020;
+    --panel: #121933;
+    --panel2: #182143;
+    --border: #283566;
+    --text: #e6ecff;
+    --muted: #93a3cf;
+    --accent: #6366f1;
+    --cyan: #22d3ee;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }}
+  header {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    background: #0d1429;
+  }}
+  .brand {{ font-weight: 700; font-size: 18px; display: flex; align-items: center; gap: 10px; }}
+  .pill {{
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--cyan);
+  }}
+  main {{
+    padding: 16px 20px 32px;
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(12, 1fr);
+  }}
+  .card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    overflow: hidden;
+  }}
+  .span-4 {{ grid-column: span 4; }}
+  .span-8 {{ grid-column: span 8; }}
+  .span-6 {{ grid-column: span 6; }}
+  .span-12 {{ grid-column: span 12; }}
+  @media (max-width: 1024px) {{
+    .span-4, .span-8, .span-6 {{ grid-column: span 12; }}
+  }}
+  h2 {{
+    margin: 0 0 10px;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }}
+  .list {{ display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }}
+  .item {{
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-size: 13px;
+  }}
+  .row {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .badge {{
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: #1f2a52;
+    color: #cbd5f5;
+  }}
+  .status-working {{ color: var(--amber); }}
+  .status-online {{ color: var(--green); }}
+  .status-blocked {{ color: var(--red); }}
+  .status-stale {{ color: var(--muted); }}
+  .kanban {{
+    display: grid;
+    grid-template-columns: repeat(5, minmax(170px, 1fr));
+    gap: 10px;
+    overflow-x: auto;
+  }}
+  .col {{
+    background: #0e152b;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    min-height: 220px;
+  }}
+  .col-title {{ font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; text-transform: uppercase; }}
+  .form-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }}
+  input, select, textarea, button {{
+    background: #0d1327;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 13px;
+  }}
+  button {{
+    background: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  button.secondary {{ background: var(--panel2); border-color: var(--border); }}
+  button.mini {{ padding: 3px 7px; font-size: 11px; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--cyan); }}
+  .muted {{ color: var(--muted); font-size: 12px; }}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>AgentBus</span>
+    <span class="pill" id="repo-name">Loading...</span>
+    <span class="pill" id="agent-count">0 agents</span>
+  </div>
+  <div class="row">
+    <span class="muted" id="last-sync">Syncing...</span>
+    <button class="secondary mini" onclick="refreshSnapshot()">Refresh Now</button>
+  </div>
+</header>
+
+<main>
+  <section class="card span-4">
+    <h2>Active Agents & Accounts</h2>
+    <div class="list" id="agents-list"></div>
+  </section>
+
+  <section class="card span-4">
+    <h2>Workspace Path Locks</h2>
+    <div class="list" id="claims-list"></div>
+  </section>
+
+  <section class="card span-4">
+    <h2>Human Coordinator Dispatch</h2>
+    <div class="form-grid">
+      <input id="task-title" placeholder="Task title..." />
+      <input id="task-assignee" placeholder="Assign to (agentId or unassigned)" />
+    </div>
+    <div class="form-grid">
+      <input id="task-paths" placeholder="Paths (comma-sep: src/auth/**)" />
+      <select id="task-prio">
+        <option value="medium">Priority: medium</option>
+        <option value="high">Priority: high</option>
+        <option value="urgent">Priority: urgent</option>
+        <option value="low">Priority: low</option>
+      </select>
+    </div>
+    <button onclick="createTask()">+ Assign Task</button>
+    <hr style="border-color: var(--border); margin: 12px 0;" />
+    <div class="form-grid">
+      <input id="msg-to" placeholder="To agentId (or all)" value="all" />
+      <input id="msg-body" placeholder="Message / directive..." />
+    </div>
+    <button class="secondary" onclick="sendMsg()">Send Cross-Agent Message</button>
+  </section>
+
+  <section class="card span-12">
+    <h2>Live Task Board</h2>
+    <div class="kanban" id="kanban-board"></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Cross-Agent Messages</h2>
+    <div class="list" id="messages-list"></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Shared Memory & Changelog</h2>
+    <div class="list" id="changelog-list"></div>
+  </section>
+</main>
+
+<script>
+const TOKEN = {token_js};
+
+async function api(path, body = null) {{
+  const opts = {{
+    method: body ? "POST" : "GET",
+    headers: {{
+      "Content-Type": "application/json",
+      ...(TOKEN ? {{ "Authorization": "Bearer " + TOKEN }} : {{}})
+    }},
+    ...(body ? {{ body: JSON.stringify(body) }} : {{}})
+  }};
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.error || "Request failed");
+  return data;
+}}
+
+function esc(s) {{
+  return String(s ?? "").replace(/[&<>"]/g, c => ({{ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }}[c]));
+}}
+
+async function refreshSnapshot() {{
+  try {{
+    const snap = await api("/api/snapshot");
+    document.getElementById("repo-name").textContent = snap.repoName || snap.repo;
+    document.getElementById("agent-count").textContent = `${{snap.agents.length}} agents`;
+    document.getElementById("last-sync").textContent = `Updated ${{snap.generatedAt}}`;
+
+    const agEl = document.getElementById("agents-list");
+    agEl.innerHTML = snap.agents.length ? snap.agents.map(a => `
+      <div class="item">
+        <div class="row">
+          <strong>${{esc(a.agentId)}}</strong>
+          <span class="badge">${{esc(a.client)}}${{a.accountLabel ? " · " + esc(a.accountLabel) : ""}}</span>
+        </div>
+        <div class="row" style="margin-top:4px;">
+          <span class="status-${{esc(a.status)}}">● ${{esc(a.status)}}</span>
+          <span class="mono">${{esc(a.branch || "")}}</span>
+        </div>
+        ${{a.workingOn ? `<div class="muted" style="margin-top:4px;">Working on: ${{esc(a.workingOn)}}</div>` : ""}}
+      </div>
+    `).join("") : '<div class="muted">No agents registered yet.</div>';
+
+    const clEl = document.getElementById("claims-list");
+    clEl.innerHTML = snap.pathClaims.length ? snap.pathClaims.map(c => `
+      <div class="item">
+        <div class="row">
+          <span class="mono">${{esc(c.pathPattern)}}</span>
+          <span class="badge">${{esc(c.mode)}}</span>
+        </div>
+        <div class="muted" style="margin-top:4px;">Held by <strong>${{esc(c.agentId)}}</strong> · expires ${{esc(c.expiresAt)}}</div>
+      </div>
+    `).join("") : '<div class="muted">No active path locks.</div>';
+
+    const statuses = ["open", "in_progress", "in_review", "blocked", "done"];
+    const kb = document.getElementById("kanban-board");
+    kb.innerHTML = statuses.map(st => {{
+      const items = snap.tasks.filter(t => t.status === st);
+      return `<div class="col">
+        <div class="col-title">${{st.replace("_", " ")}} (${{items.length}})</div>
+        ${{items.map(t => `
+          <div class="item" style="margin-bottom:8px;">
+            <div class="row">
+              <span class="mono">${{esc(t.taskId)}}</span>
+              <span class="badge">${{esc(t.priority)}}</span>
+            </div>
+            <div style="font-weight:600;margin:4px 0;">${{esc(t.title)}}</div>
+            <div class="muted">Owner: ${{esc(t.claimedBy || t.assignedTo)}}</div>
+            ${{t.paths && t.paths.length ? `<div class="mono" style="margin-top:3px;">${{esc(t.paths.join(", "))}}</div>` : ""}}
+            ${{st !== "done" ? `<div class="row" style="margin-top:6px;">
+              <button class="mini secondary" onclick="markDone('${{esc(t.taskId)}}')">Done</button>
+            </div>` : ""}}
+          </div>
+        `).join("")}}
+      </div>`;
+    }}).join("");
+
+    const mEl = document.getElementById("messages-list");
+    mEl.innerHTML = snap.messages.length ? snap.messages.map(m => `
+      <div class="item">
+        <div class="row">
+          <strong>${{esc(m.fromAgent)}} -> ${{esc(m.toAgent)}}</strong>
+          <span class="muted">${{esc(m.createdAt)}}</span>
+        </div>
+        ${{m.subject ? `<div style="font-weight:600;margin-top:3px;">${{esc(m.subject)}}</div>` : ""}}
+        <div style="margin-top:3px;">${{esc(m.body)}}</div>
+      </div>
+    `).join("") : '<div class="muted">No cross-agent messages yet.</div>';
+
+    const logEl = document.getElementById("changelog-list");
+    const memHtml = snap.memory.slice(0, 8).map(mem => `
+      <div class="item">
+        <div class="row">
+          <span class="mono">[${{esc(mem.category)}}] ${{esc(mem.key)}}</span>
+          <span class="muted">by ${{esc(mem.author)}}</span>
+        </div>
+        <div style="margin-top:3px;">${{esc(mem.value)}}</div>
+      </div>
+    `).join("");
+    const chHtml = snap.changelog.slice(0, 20).map(ev => `
+      <div class="item">
+        <div class="row">
+          <strong>${{esc(ev.agentId)}} · ${{esc(ev.action)}}</strong>
+          <span class="muted">${{esc(ev.createdAt)}}</span>
+        </div>
+        <div style="margin-top:3px;">${{esc(ev.summary)}}</div>
+      </div>
+    `).join("");
+    logEl.innerHTML = (memHtml + chHtml) || '<div class="muted">No memory or changelog entries yet.</div>';
+  }} catch (err) {{
+    document.getElementById("last-sync").textContent = "Error: " + err.message;
+  }}
+}}
+
+async function createTask() {{
+  const title = document.getElementById("task-title").value.trim();
+  if (!title) return;
+  const assignedTo = document.getElementById("task-assignee").value.trim() || "unassigned";
+  const pathsRaw = document.getElementById("task-paths").value.trim();
+  const paths = pathsRaw ? pathsRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+  const priority = document.getElementById("task-prio").value;
+  await api("/api/tool/task_create", {{ title, createdBy: "human", assignedTo, paths, priority }});
+  document.getElementById("task-title").value = "";
+  document.getElementById("task-paths").value = "";
+  refreshSnapshot();
+}}
+
+async function markDone(taskId) {{
+  await api("/api/tool/task_update", {{ taskId, agentId: "human", status: "done", releaseClaims: true }});
+  refreshSnapshot();
+}}
+
+async function sendMsg() {{
+  const toAgent = document.getElementById("msg-to").value.trim() || "all";
+  const body = document.getElementById("msg-body").value.trim();
+  if (!body) return;
+  await api("/api/tool/message_send", {{ fromAgent: "human", toAgent, body }});
+  document.getElementById("msg-body").value = "";
+  refreshSnapshot();
+}}
+
+refreshSnapshot();
+setInterval(refreshSnapshot, 2500);
+</script>
+</body>
+</html>
+"""

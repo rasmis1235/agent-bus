@@ -1,0 +1,510 @@
+"""MCP JSON-RPC 2.0 application (19 tools) with auto-reconnect daemon/SQLite backend."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from agent_bus import __version__
+from agent_bus.store import AgentBusStore
+
+SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
+
+
+def _tool(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required or [],
+        },
+    }
+
+
+TOOLS: list[dict[str, Any]] = [
+    _tool(
+        "agent_register",
+        "Register or update an AI agent identity on the repo bus (declare client type, account label, branch, capabilities, and what it is working on).",
+        {
+            "agentId": {"type": "string", "description": "Unique agent instance name e.g. claude-main, antigravity-arch, chatgpt-tests"},
+            "client": {"type": "string", "description": "antigravity, claude, chatgpt, cursor, codex, gemini, api, human"},
+            "accountLabel": {"type": "string", "description": "Optional account/profile tag e.g. work, personal, api-key-1"},
+            "branch": {"type": "string", "description": "Current git branch"},
+            "capabilities": {"type": "array", "items": {"type": "string"}},
+            "status": {"type": "string", "default": "online"},
+            "workingOn": {"type": "string"},
+            "note": {"type": "string"},
+        },
+        required=["agentId"],
+    ),
+    _tool(
+        "agent_heartbeat",
+        "Update an agent's live presence, current status (online/working/blocked/idle/offline), branch, or active focus.",
+        {
+            "agentId": {"type": "string"},
+            "status": {"type": "string"},
+            "workingOn": {"type": "string"},
+            "currentTaskId": {"type": "string"},
+            "branch": {"type": "string"},
+        },
+        required=["agentId"],
+    ),
+    _tool(
+        "agent_list",
+        "List all registered agents on the repository with live status and last-seen timestamps.",
+        {},
+    ),
+    _tool(
+        "repo_briefing",
+        "Get a complete startup briefing in one call: active agents, claimed file zones, open tasks, unread inbox messages for agentId, shared memory, and recent changelog.",
+        {"agentId": {"type": "string", "description": "Your agentId so unread inbox messages are filtered for you"}},
+    ),
+    _tool(
+        "task_create",
+        "Create a task on the shared Kanban board targeted at 'unassigned', 'any', or a specific agentId (automatically notifies assignee's inbox).",
+        {
+            "title": {"type": "string"},
+            "createdBy": {"type": "string"},
+            "description": {"type": "string"},
+            "assignedTo": {"type": "string", "default": "unassigned"},
+            "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"], "default": "medium"},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "Repo paths or globs associated with this task"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "acceptanceCriteria": {"type": "string"},
+        },
+        required=["title", "createdBy"],
+    ),
+    _tool(
+        "task_claim",
+        "Atomically claim an open/unclaimed task so two agents never work on the same task simultaneously.",
+        {"taskId": {"type": "string"}, "agentId": {"type": "string"}},
+        required=["taskId", "agentId"],
+    ),
+    _tool(
+        "task_delegate",
+        "Hand off a task from one agent to another agent (clears active claim and sends a high-priority handoff message).",
+        {
+            "taskId": {"type": "string"},
+            "fromAgent": {"type": "string"},
+            "toAgent": {"type": "string"},
+            "handoffNote": {"type": "string"},
+        },
+        required=["taskId", "fromAgent", "toAgent"],
+    ),
+    _tool(
+        "task_update",
+        "Update a task's status (open, in_progress, in_review, blocked, done, cancelled), summary, changed files, or blocker; optionally release agent path locks.",
+        {
+            "taskId": {"type": "string"},
+            "agentId": {"type": "string"},
+            "status": {"type": "string", "enum": ["open", "in_progress", "in_review", "blocked", "done", "cancelled"]},
+            "summary": {"type": "string"},
+            "filesChanged": {"type": "array", "items": {"type": "string"}},
+            "blocker": {"type": "string"},
+            "releaseClaims": {"type": "boolean", "default": False},
+        },
+        required=["taskId", "agentId"],
+    ),
+    _tool(
+        "task_list",
+        "List tasks on the shared board, optionally filtered by status or assigned agent.",
+        {
+            "status": {"type": "string"},
+            "assignedTo": {"type": "string"},
+            "limit": {"type": "integer", "default": 100},
+        },
+    ),
+    _tool(
+        "paths_claim",
+        "Claim exclusive or shared advisory write locks on repo files/folders/globs before editing so other agents see where you are working.",
+        {
+            "agentId": {"type": "string"},
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "mode": {"type": "string", "enum": ["exclusive", "shared"], "default": "exclusive"},
+            "ttlMinutes": {"type": "integer", "default": 30},
+            "reason": {"type": "string"},
+        },
+        required=["agentId", "paths"],
+    ),
+    _tool(
+        "paths_release",
+        "Release file/folder locks held by an agent (releases all held locks if paths omitted).",
+        {
+            "agentId": {"type": "string"},
+            "paths": {"type": "array", "items": {"type": "string"}},
+        },
+        required=["agentId"],
+    ),
+    _tool(
+        "paths_check",
+        "Check if any other agent currently holds locks overlapping the given repo paths before editing.",
+        {
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "requester": {"type": "string"},
+        },
+        required=["paths"],
+    ),
+    _tool(
+        "message_send",
+        "Send a cross-agent message directly to a specific agentId or broadcast to 'all'.",
+        {
+            "fromAgent": {"type": "string"},
+            "toAgent": {"type": "string", "default": "all"},
+            "subject": {"type": "string"},
+            "body": {"type": "string"},
+            "taskId": {"type": "string"},
+            "priority": {"type": "string", "default": "normal"},
+        },
+        required=["fromAgent", "body"],
+    ),
+    _tool(
+        "message_inbox",
+        "Read messages sent to your agentId (or broadcast to 'all').",
+        {
+            "agentId": {"type": "string"},
+            "unreadOnly": {"type": "boolean", "default": True},
+            "limit": {"type": "integer", "default": 50},
+        },
+        required=["agentId"],
+    ),
+    _tool(
+        "message_ack",
+        "Mark one or more inbox message IDs as read/acknowledged for agentId.",
+        {
+            "agentId": {"type": "string"},
+            "messageIds": {"type": "array", "items": {"type": "string"}},
+        },
+        required=["agentId", "messageIds"],
+    ),
+    _tool(
+        "memory_set",
+        "Write or update a persistent shared memory item (architecture decision, convention, gotcha, build command) visible to all agents.",
+        {
+            "key": {"type": "string"},
+            "value": {"type": "string"},
+            "category": {"type": "string", "default": "decision"},
+            "author": {"type": "string", "default": "system"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        required=["key", "value"],
+    ),
+    _tool(
+        "memory_search",
+        "Search persistent cross-agent shared memory entries by text query or category.",
+        {
+            "query": {"type": "string", "default": ""},
+            "category": {"type": "string", "default": ""},
+            "limit": {"type": "integer", "default": 50},
+        },
+    ),
+    _tool(
+        "changelog_append",
+        "Append a structured entry to the shared repo changelog so other agents know what files changed and why.",
+        {
+            "agentId": {"type": "string"},
+            "action": {"type": "string"},
+            "summary": {"type": "string"},
+            "files": {"type": "array", "items": {"type": "string"}},
+            "taskId": {"type": "string"},
+        },
+        required=["agentId", "action", "summary"],
+    ),
+    _tool(
+        "changelog_recent",
+        "Read recent cross-agent changelog activity for the repository.",
+        {
+            "limit": {"type": "integer", "default": 30},
+            "agentId": {"type": "string", "default": ""},
+        },
+    ),
+]
+
+
+class HybridStoreRouter:
+    """Executes tool calls against a live AgentBus daemon if reachable, falling back seamlessly to SQLite WAL."""
+
+    def __init__(self, repo_dir: Path, direct_store: AgentBusStore | None = None) -> None:
+        self.repo_dir = Path(repo_dir).resolve()
+        self._store = direct_store
+        self.daemon_file = self.repo_dir / ".agentbus" / "daemon.json"
+
+    def _get_direct_store(self) -> AgentBusStore:
+        if self._store is None:
+            self._store = AgentBusStore(self.repo_dir)
+        return self._store
+
+    def _try_daemon_call(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        # When direct_store is passed explicitly (daemon itself or tests), run in-process
+        if self._store is not None:
+            return None
+        if not self.daemon_file.is_file():
+            return None
+        try:
+            manifest = json.loads(self.daemon_file.read_text(encoding="utf-8-sig"))
+            host = str(manifest.get("host") or "127.0.0.1")
+            if host not in {"127.0.0.1", "localhost", "::1"}:
+                return None
+            port = int(manifest["port"])
+            pid = int(manifest.get("pid") or 0)
+            token = str(manifest.get("token") or "")
+            # Verify daemon PID matches health endpoint before mutating
+            with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=1.5) as hresp:
+                health = json.loads(hresp.read().decode("utf-8"))
+                if not health.get("ok") or (pid and health.get("pid") and int(health["pid"]) != pid):
+                    return None
+            req = urllib.request.Request(
+                f"http://{host}:{port}/api/tool/{tool_name}",
+                data=json.dumps(args).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    **({"Authorization": f"Bearer {token}"} if token else {}),
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("ok"):
+                    return data["result"]
+                raise ValueError(str(data.get("error") or "Daemon tool call failed"))
+        except (OSError, ValueError, KeyError, json.JSONDecodeError, http.client.HTTPException, urllib.error.URLError):
+            return None
+
+    def dispatch(self, name: str, args: dict[str, Any]) -> Any:
+        proxied = self._try_daemon_call(name, args)
+        if proxied is not None:
+            return proxied
+
+        s = self._get_direct_store()
+        if name == "agent_register":
+            return s.register_agent(
+                agent_id=str(args["agentId"]),
+                client=str(args.get("client") or "unknown"),
+                account_label=str(args.get("accountLabel") or ""),
+                branch=str(args.get("branch") or ""),
+                capabilities=list(args.get("capabilities") or []),
+                status=str(args.get("status") or "online"),
+                working_on=str(args.get("workingOn") or ""),
+                note=str(args.get("note") or ""),
+            )
+        if name == "agent_heartbeat":
+            return s.heartbeat(
+                agent_id=str(args["agentId"]),
+                status=args.get("status"),
+                working_on=args.get("workingOn"),
+                current_task_id=args.get("currentTaskId"),
+                branch=args.get("branch"),
+            )
+        if name == "agent_list":
+            return {"agents": s.list_agents()}
+        if name == "repo_briefing":
+            return s.repo_briefing(agent_id=str(args.get("agentId") or ""))
+        if name == "task_create":
+            return s.create_task(
+                title=str(args["title"]),
+                created_by=str(args["createdBy"]),
+                description=str(args.get("description") or ""),
+                assigned_to=str(args.get("assignedTo") or "unassigned"),
+                priority=str(args.get("priority") or "medium"),
+                paths=list(args.get("paths") or []),
+                tags=list(args.get("tags") or []),
+                acceptance_criteria=str(args.get("acceptanceCriteria") or ""),
+            )
+        if name == "task_claim":
+            return s.claim_task(task_id=str(args["taskId"]), agent_id=str(args["agentId"]))
+        if name == "task_delegate":
+            return s.delegate_task(
+                task_id=str(args["taskId"]),
+                from_agent=str(args["fromAgent"]),
+                to_agent=str(args["toAgent"]),
+                handoff_note=str(args.get("handoffNote") or ""),
+            )
+        if name == "task_update":
+            return s.update_task(
+                task_id=str(args["taskId"]),
+                agent_id=str(args["agentId"]),
+                status=args.get("status"),
+                summary=args.get("summary"),
+                files_changed=list(args.get("filesChanged") or []) if "filesChanged" in args else None,
+                blocker=args.get("blocker"),
+                release_claims=bool(args.get("releaseClaims", False)),
+            )
+        if name == "task_list":
+            return {
+                "tasks": s.list_tasks(
+                    status=str(args.get("status") or ""),
+                    assigned_to=str(args.get("assignedTo") or ""),
+                    limit=int(args.get("limit") or 100),
+                )
+            }
+        if name == "paths_claim":
+            return s.claim_paths(
+                agent_id=str(args["agentId"]),
+                paths=list(args["paths"]),
+                mode=str(args.get("mode") or "exclusive"),
+                ttl_minutes=int(args.get("ttlMinutes") or 30),
+                reason=str(args.get("reason") or ""),
+            )
+        if name == "paths_release":
+            return s.release_paths(
+                agent_id=str(args["agentId"]),
+                paths=list(args["paths"]) if args.get("paths") else None,
+            )
+        if name == "paths_check":
+            return s.check_paths(
+                paths=list(args["paths"]),
+                requester=str(args.get("requester") or ""),
+            )
+        if name == "message_send":
+            return s.send_message(
+                from_agent=str(args["fromAgent"]),
+                to_agent=str(args.get("toAgent") or "all"),
+                subject=str(args.get("subject") or ""),
+                body=str(args["body"]),
+                task_id=str(args.get("taskId") or ""),
+                priority=str(args.get("priority") or "normal"),
+            )
+        if name == "message_inbox":
+            return {
+                "messages": s.read_inbox(
+                    agent_id=str(args["agentId"]),
+                    unread_only=bool(args.get("unreadOnly", True)),
+                    limit=int(args.get("limit") or 50),
+                )
+            }
+        if name == "message_ack":
+            return s.ack_messages(
+                agent_id=str(args["agentId"]),
+                message_ids=list(args["messageIds"]),
+            )
+        if name == "memory_set":
+            return s.set_memory(
+                key=str(args["key"]),
+                value=str(args["value"]),
+                category=str(args.get("category") or "decision"),
+                author=str(args.get("author") or "system"),
+                tags=list(args.get("tags") or []),
+            )
+        if name == "memory_search":
+            return {
+                "entries": s.search_memory(
+                    query=str(args.get("query") or ""),
+                    category=str(args.get("category") or ""),
+                    limit=int(args.get("limit") or 50),
+                )
+            }
+        if name == "changelog_append":
+            return s.append_changelog(
+                agent_id=str(args["agentId"]),
+                action=str(args["action"]),
+                summary=str(args["summary"]),
+                files=list(args.get("files") or []),
+                task_id=str(args.get("taskId") or ""),
+            )
+        if name == "changelog_recent":
+            return {
+                "entries": s.recent_changelog(
+                    limit=int(args.get("limit") or 30),
+                    agent_id=str(args.get("agentId") or ""),
+                )
+            }
+        raise ValueError(f"Unknown tool: {name}")
+
+
+class AgentBusMcpApp:
+    """MCP JSON-RPC 2.0 handler shared between stdio and Streamable HTTP transports."""
+
+    def __init__(self, router: HybridStoreRouter) -> None:
+        self.router = router
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+        return self.router.dispatch(name, args)
+
+    def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+
+        if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
+            return None
+
+        if not isinstance(method, str):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
+
+        try:
+            if method == "initialize":
+                req_proto = str(params.get("protocolVersion") or SUPPORTED_PROTOCOLS[0])
+                proto = req_proto if req_proto in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": "agent-bus", "version": __version__},
+                    },
+                }
+
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+            if method == "tools/call":
+                tool_name = str(params.get("name") or "")
+                arguments = dict(params.get("arguments") or {})
+                try:
+                    result = self.call_tool(tool_name, arguments)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
+                            "isError": False,
+                        },
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": str(exc)}],
+                            "isError": True,
+                        },
+                    }
+
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        except Exception as exc:  # noqa: BLE001
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
+
+
+def serve_stdio(app: AgentBusMcpApp) -> int:
+    """Run MCP server over line-delimited JSON-RPC stdio."""
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = app.handle_jsonrpc(msg)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0

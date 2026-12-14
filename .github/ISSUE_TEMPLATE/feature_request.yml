@@ -1,0 +1,12 @@
+name: Feature Request
+description: Suggest a new mediator tool, adapter, or dashboard capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposal
+      description: Describe the multi-agent coordination feature and desired workflow.
+    validations:
+      required: true
