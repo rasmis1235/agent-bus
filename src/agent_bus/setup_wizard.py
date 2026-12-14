@@ -113,18 +113,24 @@ def _merge_codex_toml(config_path: Path, command: str, args: list[str]) -> bool:
     if not backup.exists():
         backup.write_text(raw, encoding="utf-8")
 
-    # Remove existing [mcp_servers.agent-bus] block if present
-    cleaned = re.sub(
-        r"\r?\n?\[mcp_servers\.agent-bus\]\r?\n(?:[^\[]*(?:\r?\n|$))*",
-        "\n",
-        raw,
-        flags=re.MULTILINE,
-    ).rstrip()
+    # Strip any prior [mcp_servers.agent-bus] section line-by-line until the next top-level TOML header
+    kept_lines: list[str] = []
+    skipping = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if re.match(r"^\[mcp_servers\.agent-bus(?:\.|\])", stripped):
+            skipping = True
+            continue
+        if skipping and stripped.startswith("[") and not stripped.startswith("[mcp_servers.agent-bus"):
+            skipping = False
+        if not skipping:
+            kept_lines.append(line)
 
+    cleaned = "\n".join(kept_lines).rstrip()
     cmd_escaped = command.replace("'", "''")
     args_json = json.dumps(args)
     block = f"\n\n[mcp_servers.agent-bus]\ncommand = '{cmd_escaped}'\nargs = {args_json}\n"
-    config_path.write_text(cleaned + block, encoding="utf-8")
+    config_path.write_text((cleaned + block) if cleaned else block.lstrip(), encoding="utf-8")
     return True
 
 

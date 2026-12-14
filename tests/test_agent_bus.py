@@ -319,7 +319,10 @@ class TestAgentBus(unittest.TestCase):
             (fake_home / ".cursor").mkdir(parents=True)
             (fake_home / ".codex").mkdir(parents=True)
             (fake_home / ".claude.json").write_text('{"mcpServers": {"existing": {"command": "x"}}}', encoding="utf-8")
-            (fake_home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+            (fake_home / ".codex" / "config.toml").write_text(
+                'model = "gpt-5"\n\n[mcp_servers.other.env]\nKEY = "val"\n',
+                encoding="utf-8",
+            )
 
             res = run_auto_setup(repo, home_dir=fake_home, start_daemon=False)
             self.assertEqual(res["status"], "DONE SETUP")
@@ -337,6 +340,19 @@ class TestAgentBus(unittest.TestCase):
             self.assertIn("agent-bus", agy_cfg["mcpServers"])
             codex_toml = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
             self.assertIn("[mcp_servers.agent-bus]", codex_toml)
+
+            # Re-running setup twice must not corrupt TOML when args = [...] contains '['
+            res2 = run_auto_setup(repo, home_dir=fake_home, start_daemon=False)
+            self.assertEqual(res2["status"], "DONE SETUP")
+            codex_toml_2 = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertEqual(codex_toml_2.count("[mcp_servers.agent-bus]"), 1)
+            self.assertEqual(codex_toml_2.count('args = ["'), 1)
+            if sys.version_info >= (3, 11):
+                import tomllib
+                parsed_toml = tomllib.loads(codex_toml_2)
+                self.assertEqual(parsed_toml["mcp_servers"]["other"]["env"], {"KEY": "val"})
+                self.assertIn("agent-bus", parsed_toml["mcp_servers"])
+                self.assertEqual(parsed_toml["mcp_servers"]["agent-bus"]["args"][-1], str(repo.resolve()))
 
     def test_relay_auto_failover_on_rate_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
