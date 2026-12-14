@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-VALID_TASK_STATUSES = ("open", "in_progress", "in_review", "blocked", "done", "cancelled")
+VALID_TASK_STATUSES = ("open", "in_progress", "handoff_ready", "in_review", "blocked", "done", "cancelled")
 VALID_PRIORITIES = ("low", "medium", "high", "urgent")
 VALID_CLAIM_MODES = ("exclusive", "shared")
 
@@ -206,6 +206,24 @@ class AgentBusStore:
                     task_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS task_checkpoints (
+                    checkpoint_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    progress_pct INTEGER NOT NULL DEFAULT 0,
+                    completed_steps TEXT NOT NULL DEFAULT '[]',
+                    remaining_steps TEXT NOT NULL DEFAULT '[]',
+                    current_file TEXT NOT NULL DEFAULT '',
+                    current_location TEXT NOT NULL DEFAULT '',
+                    files_modified TEXT NOT NULL DEFAULT '[]',
+                    next_action TEXT NOT NULL DEFAULT '',
+                    verification_state TEXT NOT NULL DEFAULT '',
+                    working_branch TEXT NOT NULL DEFAULT '',
+                    limit_reason TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -312,6 +330,19 @@ class AgentBusStore:
                     f"- `{t['taskId']}` [{t['status']} / {t['priority']}] **{t['title']}** (owner: `{owner}`)"
                 )
         (self.bus_dir / "WORKSPACE_MAP.md").write_text("\n".join(wm_lines) + "\n", encoding="utf-8")
+
+        # AGENTBUS_CHECKPOINTS.md
+        cp_lines = [f"# AgentBus Checkpoints & Handoffs (`{self.repo_dir.name}`)", ""]
+        if not snap.get("checkpoints"):
+            cp_lines.append("_No mid-work checkpoints recorded yet._")
+        else:
+            for cp in snap["checkpoints"]:
+                reason_s = f" | limit: `{cp['limitReason']}`" if cp["limitReason"] else ""
+                loc_s = f" | at: `{cp['currentFile']}` ({cp['currentLocation']})" if cp["currentFile"] else ""
+                cp_lines.append(
+                    f"- `{cp['createdAt']}` **`{cp['taskId']}`** ({cp['progressPct']}% by `{cp['agentId']}`{reason_s}{loc_s}) -> next: {cp['nextAction'] or '(none)'}"
+                )
+        (self.bus_dir / "AGENTBUS_CHECKPOINTS.md").write_text("\n".join(cp_lines) + "\n", encoding="utf-8")
 
     # ── Agents ──────────────────────────────────────────────────────────────
 
@@ -895,6 +926,300 @@ class AgentBusStore:
             for r in rows
         ]
 
+    # ── Checkpoints & Mid-Work Limit Handoffs ───────────────────────────────
+
+    def _row_to_checkpoint(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "checkpointId": row["checkpoint_id"],
+            "taskId": row["task_id"],
+            "agentId": row["agent_id"],
+            "progressPct": int(row["progress_pct"]),
+            "completedSteps": json.loads(row["completed_steps"]),
+            "remainingSteps": json.loads(row["remaining_steps"]),
+            "currentFile": row["current_file"],
+            "currentLocation": row["current_location"],
+            "filesModified": json.loads(row["files_modified"]),
+            "nextAction": row["next_action"],
+            "verificationState": row["verification_state"],
+            "workingBranch": row["working_branch"],
+            "limitReason": row["limit_reason"],
+            "notes": row["notes"],
+            "createdAt": row["created_at"],
+        }
+
+    def _insert_checkpoint(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        task_id: str,
+        agent_id: str,
+        progress_pct: int,
+        completed_steps: list[str],
+        remaining_steps: list[str],
+        current_file: str,
+        current_location: str,
+        files_modified: list[str],
+        next_action: str,
+        verification_state: str,
+        working_branch: str,
+        limit_reason: str,
+        notes: str,
+        now: str,
+    ) -> dict[str, Any]:
+        cid = f"CP-{uuid.uuid4().hex[:8]}"
+        pct = max(0, min(100, int(progress_pct)))
+        norm_files = [norm_path_pattern(f) for f in files_modified if f.strip()]
+        norm_cur = norm_path_pattern(current_file) if current_file.strip() else ""
+        conn.execute(
+            """
+            INSERT INTO task_checkpoints (
+                checkpoint_id, task_id, agent_id, progress_pct, completed_steps, remaining_steps,
+                current_file, current_location, files_modified, next_action, verification_state,
+                working_branch, limit_reason, notes, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                task_id,
+                agent_id,
+                pct,
+                json.dumps(completed_steps),
+                json.dumps(remaining_steps),
+                norm_cur,
+                current_location.strip(),
+                json.dumps(norm_files),
+                next_action.strip(),
+                verification_state.strip(),
+                working_branch.strip(),
+                limit_reason.strip(),
+                notes.strip(),
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM task_checkpoints WHERE checkpoint_id = ?", (cid,)).fetchone()
+        return self._row_to_checkpoint(row)
+
+    def save_checkpoint(
+        self,
+        *,
+        task_id: str,
+        agent_id: str,
+        progress_pct: int = 0,
+        completed_steps: list[str] | None = None,
+        remaining_steps: list[str] | None = None,
+        current_file: str = "",
+        current_location: str = "",
+        files_modified: list[str] | None = None,
+        next_action: str = "",
+        verification_state: str = "",
+        working_branch: str = "",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        now = _iso()
+        with self._write_tx() as conn:
+            trow = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if trow is None:
+                raise ValueError(f"Task not found: {task_id}")
+            cp = self._insert_checkpoint(
+                conn,
+                task_id=task_id,
+                agent_id=agent_id,
+                progress_pct=progress_pct,
+                completed_steps=list(completed_steps or []),
+                remaining_steps=list(remaining_steps or []),
+                current_file=current_file,
+                current_location=current_location,
+                files_modified=list(files_modified or []),
+                next_action=next_action,
+                verification_state=verification_state,
+                working_branch=working_branch,
+                limit_reason="",
+                notes=notes,
+                now=now,
+            )
+            conn.execute(
+                "UPDATE agents SET working_on = ?, last_seen_at = ? WHERE agent_id = ?",
+                (f"{trow['title']} ({cp['progressPct']}%)", now, agent_id),
+            )
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.checkpoint', ?, ?, ?, ?)",
+                (agent_id, f"Checkpoint ({cp['progressPct']}%) on '{trow['title']}': {cp['nextAction'] or 'in progress'}", json.dumps(cp["filesModified"]), task_id, now),
+            )
+        self._sync_markdown_mirrors()
+        return cp
+
+    def handoff_on_limit(
+        self,
+        *,
+        task_id: str,
+        from_agent: str,
+        to_agent: str = "any",
+        limit_reason: str = "rate_limit",
+        progress_pct: int = 0,
+        completed_steps: list[str] | None = None,
+        remaining_steps: list[str] | None = None,
+        current_file: str = "",
+        current_location: str = "",
+        files_modified: list[str] | None = None,
+        next_action: str = "",
+        verification_state: str = "",
+        working_branch: str = "",
+        notes: str = "",
+        ttl_minutes: int = 45,
+    ) -> dict[str, Any]:
+        """Atomically checkpoint progress, transfer/release path locks, and ship an urgent resume bundle."""
+        now_dt = _utc_now()
+        now = _iso(now_dt)
+        exp_s = _iso(now_dt + timedelta(minutes=max(1, ttl_minutes)))
+        target = to_agent.strip() or "any"
+        with self._write_tx() as conn:
+            trow = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if trow is None:
+                raise ValueError(f"Task not found: {task_id}")
+            cp = self._insert_checkpoint(
+                conn,
+                task_id=task_id,
+                agent_id=from_agent,
+                progress_pct=progress_pct,
+                completed_steps=list(completed_steps or []),
+                remaining_steps=list(remaining_steps or []),
+                current_file=current_file,
+                current_location=current_location,
+                files_modified=list(files_modified or []),
+                next_action=next_action,
+                verification_state=verification_state,
+                working_branch=working_branch,
+                limit_reason=limit_reason or "rate_limit",
+                notes=notes,
+                now=now,
+            )
+
+            # Put task in handoff_ready state so another agent can immediately claim & resume it
+            assigned_val = "unassigned" if target in {"any", "unassigned", "all"} else target
+            summary_line = f"Handoff at {cp['progressPct']}% due to {cp['limitReason']} -> {assigned_val}"
+            conn.execute(
+                """
+                UPDATE tasks SET
+                    status = 'handoff_ready',
+                    assigned_to = ?,
+                    claimed_by = '',
+                    blocker = ?,
+                    summary = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (assigned_val, cp["limitReason"], summary_line, now, task_id),
+            )
+
+            # Mark sender offline/rate_limited and clear active task
+            agent_status = "rate_limited" if "limit" in cp["limitReason"] or "quota" in cp["limitReason"] else "offline"
+            conn.execute(
+                "UPDATE agents SET status = ?, current_task_id = '', working_on = '', last_seen_at = ? WHERE agent_id = ?",
+                (agent_status, now, from_agent),
+            )
+
+            # Transfer exclusive locks directly to target agent if named, otherwise release them cleanly
+            held_rows = conn.execute("SELECT * FROM path_claims WHERE agent_id = ?", (from_agent,)).fetchall()
+            transferred_paths: list[str] = []
+            if assigned_val != "unassigned":
+                for hr in held_rows:
+                    conn.execute(
+                        "UPDATE path_claims SET agent_id = ?, claimed_at = ?, expires_at = ?, reason = ? WHERE claim_id = ?",
+                        (assigned_val, now, exp_s, f"Transferred on {cp['limitReason']} from {from_agent}", hr["claim_id"]),
+                    )
+                    transferred_paths.append(hr["path_pattern"])
+            else:
+                conn.execute("DELETE FROM path_claims WHERE agent_id = ?", (from_agent,))
+
+            recipient = "all" if assigned_val == "unassigned" else assigned_val
+            msg_body = (
+                f"Agent '{from_agent}' hit '{cp['limitReason']}' at {cp['progressPct']}% on task {task_id} ('{trow['title']}').\n"
+                f"Current file: {cp['currentFile'] or '(none)'} {cp['currentLocation']}\n"
+                f"Next action: {cp['nextAction'] or '(see remaining steps)'}\n"
+                f"Remaining steps: {json.dumps(cp['remainingSteps'])}\n"
+                f"Call task_resume(taskId='{task_id}', agentId='<your_id>') to pick up exactly where they stopped."
+            )
+            conn.execute(
+                "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'urgent', ?)",
+                (
+                    f"M-{uuid.uuid4().hex[:8]}",
+                    from_agent,
+                    recipient,
+                    f"LIMIT HANDOFF ({cp['progressPct']}%): {trow['title']}",
+                    msg_body,
+                    task_id,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.handoff_limit', ?, ?, ?, ?)",
+                (from_agent, summary_line, json.dumps(cp["filesModified"]), task_id, now),
+            )
+            updated_task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        self._sync_markdown_mirrors()
+        return {
+            "task": self._row_to_task(updated_task),
+            "checkpoint": cp,
+            "transferredPaths": transferred_paths,
+            "notified": recipient,
+        }
+
+    def list_checkpoints(self, *, task_id: str = "", limit: int = 30) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM task_checkpoints"
+        args: list[Any] = []
+        if task_id:
+            sql += " WHERE task_id = ?"
+            args.append(task_id)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        args.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [self._row_to_checkpoint(r) for r in rows]
+
+    def resume_task(self, *, task_id: str, agent_id: str, ttl_minutes: int = 30) -> dict[str, Any]:
+        """Claim a handed-off/open task, acquire its path locks if clear, and return the full resume package."""
+        task = self.claim_task(task_id=task_id, agent_id=agent_id)
+        checkpoints = self.list_checkpoints(task_id=task_id, limit=5)
+        latest_cp = checkpoints[0] if checkpoints else None
+
+        # Ensure path locks are active for the resuming agent (claim task paths + current file if not held)
+        desired_paths = list(task["paths"])
+        if latest_cp and latest_cp["currentFile"] and latest_cp["currentFile"] not in desired_paths:
+            desired_paths.append(latest_cp["currentFile"])
+        path_result: dict[str, Any] = {"granted": True, "claims": [], "conflicts": []}
+        if desired_paths:
+            path_result = self.claim_paths(
+                agent_id=agent_id,
+                paths=desired_paths,
+                mode="exclusive",
+                ttl_minutes=ttl_minutes,
+                reason=f"Resumed task {task_id}",
+            )
+
+        if latest_cp:
+            resume_prompt = (
+                f"RESUMING TASK {task['taskId']}: {task['title']}\n"
+                f"Prior agent '{latest_cp['agentId']}' stopped at {latest_cp['progressPct']}% ({latest_cp['limitReason'] or 'checkpoint'}).\n"
+                f"Completed steps: {latest_cp['completedSteps']}\n"
+                f"Remaining steps: {latest_cp['remainingSteps']}\n"
+                f"Current file/location: {latest_cp['currentFile']} {latest_cp['currentLocation']}\n"
+                f"Files already modified: {latest_cp['filesModified']}\n"
+                f"Verification state: {latest_cp['verificationState']}\n"
+                f"Exact next action: {latest_cp['nextAction']}\n"
+                f"Notes: {latest_cp['notes']}"
+            )
+        else:
+            resume_prompt = f"RESUMING TASK {task['taskId']}: {task['title']}\nDescription: {task['description']}"
+
+        return {
+            "task": task,
+            "checkpoint": latest_cp,
+            "pathLocks": path_result,
+            "resumePrompt": resume_prompt,
+            "sharedMemory": self.search_memory(limit=25),
+            "recentChangelog": self.recent_changelog(limit=15),
+        }
+
     # ── Briefing & Snapshot ─────────────────────────────────────────────────
 
     def repo_briefing(self, *, agent_id: str = "") -> dict[str, Any]:
@@ -906,6 +1231,7 @@ class AgentBusStore:
         inbox = self.read_inbox(agent_id=agent_id, unread_only=True, limit=30) if agent_id else []
         memory = self.search_memory(limit=25)
         recent = self.recent_changelog(limit=20)
+        checkpoints = self.list_checkpoints(limit=15)
         return {
             "repo": str(self.repo_dir),
             "agents": agents,
@@ -922,6 +1248,7 @@ class AgentBusStore:
             ],
             "activeTasks": open_tasks,
             "myUnreadInbox": inbox,
+            "latestCheckpoints": checkpoints,
             "sharedMemory": memory,
             "recentChangelog": recent,
         }
@@ -962,6 +1289,7 @@ class AgentBusStore:
                 }
                 for m in msgs
             ],
+            "checkpoints": self.list_checkpoints(limit=30),
             "memory": self.search_memory(limit=100),
             "changelog": self.recent_changelog(limit=changelog_limit),
         }

@@ -14,6 +14,7 @@ from typing import Any
 from agent_bus import __version__
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter, serve_stdio
 from agent_bus.server import DEFAULT_PORT_START, create_http_server
+from agent_bus.setup_wizard import run_auto_setup, start_daemon_background
 from agent_bus.store import AgentBusStore
 
 AGENTS_MD_TEMPLATE = """# Multi-Agent Collaboration Rules (AgentBus)
@@ -118,8 +119,47 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_setup(args: argparse.Namespace) -> int:
+    result = run_auto_setup(
+        Path(args.repo),
+        start_daemon=not args.no_daemon,
+        host=args.host,
+        port=args.port,
+        auth_token=args.auth_token,
+        open_browser=args.open,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).resolve()
+    if args.detach:
+        info = start_daemon_background(
+            repo_dir,
+            host=args.host,
+            port=args.port,
+            auth_token=args.auth_token,
+        )
+        url = f"http://{info['host']}:{info['port']}"
+        if args.open:
+            webbrowser.open(f"{url}/")
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "detached": True,
+                    "pid": info.get("pid"),
+                    "dashboardUrl": f"{url}/",
+                    "mcpHttpUrl": f"{url}/mcp",
+                    "token": info.get("token"),
+                    "alreadyRunning": info.get("alreadyRunning", False),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
     srv, token, store, manifest_path = create_http_server(
         repo_dir,
         host=args.host,
@@ -284,8 +324,90 @@ def _cmd_paths(args: argparse.Namespace) -> int:
     return 0
 
 
+def _split_cmd(raw: str) -> list[str]:
+    tokens = shlex.split(raw, posix=(sys.platform != "win32"))
+    return [
+        tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+        for tok in tokens
+    ]
+
+
+def _run_cli_subprocess(cmd_str: str, repo_dir: Path, prompt_text: str) -> subprocess.CompletedProcess[str]:
+    full_cmd = _split_cmd(cmd_str)
+    if "{prompt}" in full_cmd:
+        cmd_exec = [prompt_text if tok == "{prompt}" else tok for tok in full_cmd]
+        return subprocess.run(cmd_exec, cwd=repo_dir, text=True, capture_output=True)
+    return subprocess.run(full_cmd, cwd=repo_dir, input=prompt_text, text=True, capture_output=True)
+
+
+def _cmd_checkpoint(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    router = HybridStoreRouter(repo_dir)
+    try:
+        res = router.dispatch(
+            "task_checkpoint",
+            {
+                "taskId": args.task_id,
+                "agentId": args.agent,
+                "progressPct": args.progress,
+                "completedSteps": args.completed or [],
+                "remainingSteps": args.remaining or [],
+                "currentFile": args.current_file or "",
+                "currentLocation": args.location or "",
+                "filesModified": args.files or [],
+                "nextAction": args.next_action or "",
+                "notes": args.notes or "",
+            },
+        )
+        print(json.dumps(res, indent=2))
+    finally:
+        if router._store is not None:
+            router._store.close()
+    return 0
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    router = HybridStoreRouter(repo_dir)
+    try:
+        res = router.dispatch(
+            "task_handoff_on_limit",
+            {
+                "taskId": args.task_id,
+                "fromAgent": args.agent,
+                "toAgent": args.to or "any",
+                "limitReason": args.reason,
+                "progressPct": args.progress,
+                "completedSteps": args.completed or [],
+                "remainingSteps": args.remaining or [],
+                "currentFile": args.current_file or "",
+                "currentLocation": args.location or "",
+                "filesModified": args.files or [],
+                "nextAction": args.next_action or "",
+                "notes": args.notes or "",
+            },
+        )
+        print(json.dumps(res, indent=2))
+    finally:
+        if router._store is not None:
+            router._store.close()
+    return 0
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    router = HybridStoreRouter(repo_dir)
+    try:
+        res = router.dispatch("task_resume", {"taskId": args.task_id, "agentId": args.agent})
+        print(json.dumps(res, indent=2))
+    finally:
+        if router._store is not None:
+            router._store.close()
+    return 0
+
+
 def _cmd_relay(args: argparse.Namespace) -> int:
-    """Wrap any local AI CLI command with live AgentBus briefing context + presence & changelog updates."""
+    """Wrap any local AI CLI command with live AgentBus context injection and optional limit-failover."""
     repo_dir = Path(args.repo).resolve()
     router = HybridStoreRouter(repo_dir)
     agent_id = args.agent
@@ -308,16 +430,66 @@ def _cmd_relay(args: argparse.Namespace) -> int:
             f"{json.dumps(briefing, indent=2)}\n\n"
             f"[Task Prompt]\n{args.prompt}\n"
         )
-        raw_tokens = shlex.split(args.cmd, posix=(sys.platform != "win32"))
-        full_cmd = [
-            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-            for tok in raw_tokens
-        ]
-        if "{prompt}" in full_cmd:
-            cmd_exec = [context_block if tok == "{prompt}" else tok for tok in full_cmd]
-            proc = subprocess.run(cmd_exec, cwd=repo_dir, text=True)
-        else:
-            proc = subprocess.run(full_cmd, cwd=repo_dir, input=context_block, text=True)
+        proc = _run_cli_subprocess(args.cmd, repo_dir, context_block)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+
+        combined_out = f"{proc.stdout}\n{proc.stderr}".lower()
+        limit_hit = proc.returncode != 0 or any(
+            kw in combined_out
+            for kw in ("rate limit", "rate_limit", "quota", "429", "usage limit", "limit reached")
+        )
+
+        if limit_hit and args.fallback_cmd:
+            fallback_agent = args.fallback_agent or f"{agent_id}-fallback"
+            task_id = args.task_id
+            if not task_id:
+                created = router.dispatch(
+                    "task_create",
+                    {
+                        "title": args.task or "Failover relay task",
+                        "createdBy": agent_id,
+                        "assignedTo": fallback_agent,
+                        "description": args.prompt,
+                    },
+                )
+                task_id = created["taskId"]
+
+            router.dispatch(
+                "task_handoff_on_limit",
+                {
+                    "taskId": task_id,
+                    "fromAgent": agent_id,
+                    "toAgent": fallback_agent,
+                    "limitReason": "rate_limit_or_error",
+                    "nextAction": args.prompt,
+                    "notes": f"Primary command exited {proc.returncode}; auto-shipping to {fallback_agent}.",
+                },
+            )
+            router.dispatch(
+                "agent_register",
+                {"agentId": fallback_agent, "client": "cli-fallback", "status": "working"},
+            )
+            resume_pkg = router.dispatch("task_resume", {"taskId": task_id, "agentId": fallback_agent})
+            fb_prompt = f"{resume_pkg['resumePrompt']}\n\n[Original Task Prompt]\n{args.prompt}\n"
+            fb_proc = _run_cli_subprocess(args.fallback_cmd, repo_dir, fb_prompt)
+            if fb_proc.stdout:
+                sys.stdout.write(fb_proc.stdout)
+            if fb_proc.stderr:
+                sys.stderr.write(fb_proc.stderr)
+            router.dispatch(
+                "changelog_append",
+                {
+                    "agentId": fallback_agent,
+                    "action": "relay.failover_complete" if fb_proc.returncode == 0 else "relay.failover_failed",
+                    "summary": f"Failover relay '{args.fallback_cmd}' exited {fb_proc.returncode}",
+                    "taskId": task_id,
+                },
+            )
+            router.dispatch("agent_heartbeat", {"agentId": fallback_agent, "status": "online", "workingOn": ""})
+            return fb_proc.returncode
 
         router.dispatch(
             "changelog_append",
@@ -325,6 +497,7 @@ def _cmd_relay(args: argparse.Namespace) -> int:
                 "agentId": agent_id,
                 "action": "relay.complete" if proc.returncode == 0 else "relay.failed",
                 "summary": f"CLI relay '{args.cmd}' exited with code {proc.returncode}",
+                "taskId": args.task_id or "",
             },
         )
         router.dispatch("agent_heartbeat", {"agentId": agent_id, "status": "online", "workingOn": ""})
@@ -345,12 +518,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--force", action="store_true", help="Overwrite AGENTS.md if it exists")
     p_init.set_defaults(func=_cmd_init)
 
+    p_setup = sub.add_parser("setup", help="One-command auto-setup: init repo, wire all installed AI clients, start daemon, and report DONE SETUP")
+    p_setup.add_argument("--repo", default=".", help="Target repository path")
+    p_setup.add_argument("--host", default="127.0.0.1")
+    p_setup.add_argument("--port", type=int, default=DEFAULT_PORT_START)
+    p_setup.add_argument("--auth-token", default=None)
+    p_setup.add_argument("--no-daemon", action="store_true", help="Configure repo and AI clients without starting background daemon")
+    p_setup.add_argument("--open", action="store_true", help="Open Web Dashboard in browser after setup")
+    p_setup.set_defaults(func=_cmd_setup)
+
     p_serve = sub.add_parser("serve", help="Run the live Dashboard UI, REST API, and Streamable HTTP /mcp daemon")
     p_serve.add_argument("--repo", default=".")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=DEFAULT_PORT_START)
     p_serve.add_argument("--auth-token", default=None, help="Static Bearer token for HTTP /mcp & API")
     p_serve.add_argument("--no-auth", action="store_true", help="Disable Bearer auth (local testing only)")
+    p_serve.add_argument("--detach", action="store_true", help="Start daemon in background and return immediately")
     p_serve.add_argument("--open", action="store_true", help="Open Dashboard in default browser")
     p_serve.set_defaults(func=_cmd_serve)
 
@@ -439,7 +622,43 @@ def build_parser() -> argparse.ArgumentParser:
     pp_k.add_argument("--paths", nargs="+", required=True)
     p_paths.set_defaults(func=_cmd_paths)
 
-    p_relay = sub.add_parser("relay", help="Run any external CLI agent with live AgentBus context injection")
+    p_cp = sub.add_parser("checkpoint", help="Save an exact mid-work checkpoint for a task")
+    p_cp.add_argument("--repo", default=".")
+    p_cp.add_argument("--agent", required=True)
+    p_cp.add_argument("--task-id", required=True)
+    p_cp.add_argument("--progress", type=int, default=0)
+    p_cp.add_argument("--completed", nargs="*", default=[])
+    p_cp.add_argument("--remaining", nargs="*", default=[])
+    p_cp.add_argument("--current-file", default="")
+    p_cp.add_argument("--location", default="")
+    p_cp.add_argument("--files", nargs="*", default=[])
+    p_cp.add_argument("--next-action", default="")
+    p_cp.add_argument("--notes", default="")
+    p_cp.set_defaults(func=_cmd_checkpoint)
+
+    p_ho = sub.add_parser("handoff", help="Hand off a task with checkpoint & lock transfer when hitting limits")
+    p_ho.add_argument("--repo", default=".")
+    p_ho.add_argument("--agent", required=True)
+    p_ho.add_argument("--task-id", required=True)
+    p_ho.add_argument("--to", default="any")
+    p_ho.add_argument("--reason", default="rate_limit")
+    p_ho.add_argument("--progress", type=int, default=0)
+    p_ho.add_argument("--completed", nargs="*", default=[])
+    p_ho.add_argument("--remaining", nargs="*", default=[])
+    p_ho.add_argument("--current-file", default="")
+    p_ho.add_argument("--location", default="")
+    p_ho.add_argument("--files", nargs="*", default=[])
+    p_ho.add_argument("--next-action", default="")
+    p_ho.add_argument("--notes", default="")
+    p_ho.set_defaults(func=_cmd_handoff)
+
+    p_res = sub.add_parser("resume", help="Claim and resume a handed-off task from its latest checkpoint")
+    p_res.add_argument("--repo", default=".")
+    p_res.add_argument("--agent", required=True)
+    p_res.add_argument("--task-id", required=True)
+    p_res.set_defaults(func=_cmd_resume)
+
+    p_relay = sub.add_parser("relay", help="Run any external CLI agent with live context injection & limit failover")
     p_relay.add_argument("--repo", default=".")
     p_relay.add_argument("--agent", required=True, help="Agent ID e.g. claude-cli-work")
     p_relay.add_argument("--client", default="cli", help="Client label e.g. claude, codex, gemini, agy")
@@ -447,6 +666,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--cmd", required=True, help="Shell command e.g. 'claude -p {prompt}' or 'codex exec {prompt}'")
     p_relay.add_argument("--prompt", required=True, help="Task instructions for the agent")
     p_relay.add_argument("--task", default="")
+    p_relay.add_argument("--task-id", default="", help="Existing taskId to associate with this run")
+    p_relay.add_argument("--fallback-agent", default="", help="Agent ID to hand off to if primary hits limits")
+    p_relay.add_argument("--fallback-cmd", default="", help="Fallback CLI command if primary hits rate limit / exits non-zero")
     p_relay.set_defaults(func=_cmd_relay)
 
     return parser

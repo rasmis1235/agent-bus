@@ -1,0 +1,308 @@
+"""Zero-friction one-command setup wizard for AgentBus across all local AI clients."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from agent_bus import __version__
+from agent_bus.store import AgentBusStore
+
+AGENTS_RULES = """# Multi-Agent Collaboration Rules (AgentBus)
+
+This repository uses **AgentBus** (`agent-bus`) as a live mediator across Antigravity, Claude, ChatGPT, Cursor, Codex, and CLI agents.
+
+## Mandatory Loop for Every AI Agent
+
+1. **Register & Read Live Briefing First**
+   - Call `agent_register` (`agentId`, `client`, `accountLabel`, `branch`, `workingOn`).
+   - Call `repo_briefing(agentId=...)` to inspect active agents, claimed files, open or `handoff_ready` tasks, unread inbox messages, checkpoints, shared memory, and changelog.
+2. **Claim or Divide Tasks (`task_claim` / `task_create` / `task_delegate`)**
+   - Pick up `handoff_ready` work with `task_resume(taskId, agentId)` so you continue from the exact checkpoint and file location.
+   - Break large requests into sub-tasks (`task_create`, `task_delegate`) so other connected agents can work in parallel.
+3. **Lock Files Before Editing (`paths_claim`)**
+   - Claim paths/globs (`paths_claim(agentId, paths=["src/auth/**"])`) before writing code. Never overwrite paths locked by another active agent.
+4. **Checkpoint & Hand Off Cleanly If Hitting Limits (`task_checkpoint` / `task_handoff_on_limit`)**
+   - Periodically save progress with `task_checkpoint`.
+   - If you hit a usage limit, quota exhaustion, or context limit mid-task, call `task_handoff_on_limit(...)` immediately with `completedSteps`, `remainingSteps`, `currentFile`, `currentLocation`, `filesModified`, `nextAction`, and `limitReason` so another agent or account continues seamlessly without losing work.
+5. **Close Out Done Tasks**
+   - Call `memory_set` for key architectural decisions, and `task_update(taskId, agentId, status="done", releaseClaims=true)`.
+"""
+
+CURSOR_RULE = """---
+description: Coordinate with other AI agents on this repo via AgentBus MCP
+alwaysApply: true
+---
+Before editing files or picking work, call `agent_register` and `repo_briefing` on the `agent-bus` MCP server. Claim tasks (`task_claim` or `task_resume`), claim file locks (`paths_claim`), save checkpoints (`task_checkpoint`), and call `task_handoff_on_limit` if hitting limits.
+"""
+
+
+def resolve_mcp_command() -> tuple[str, list[str]]:
+    """Resolve the most reliable agent-bus launch command on this OS."""
+    found = shutil.which("agent-bus")
+    if found:
+        return found, []
+    scripts_dir = Path(sys.executable).resolve().parent
+    candidate = scripts_dir / ("agent-bus.exe" if os.name == "nt" else "agent-bus")
+    if candidate.is_file():
+        return str(candidate), []
+    return sys.executable, ["-m", "agent_bus"]
+
+
+def ensure_gitignore(repo_dir: Path) -> None:
+    gi = repo_dir / ".gitignore"
+    entries = [".agentbus/bus.db*", ".agentbus/daemon.json"]
+    existing = gi.read_text(encoding="utf-8") if gi.is_file() else ""
+    lines = set(existing.splitlines())
+    missing = [e for e in entries if e not in lines]
+    if missing:
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        gi.write_text(existing + prefix + "\n".join(missing) + "\n", encoding="utf-8")
+
+
+def _append_section_if_missing(path: Path, marker: str, content: str) -> None:
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8")
+        if marker in existing:
+            return
+        sep = "\n\n" if existing.strip() else ""
+        path.write_text(existing.rstrip() + sep + content, encoding="utf-8")
+    else:
+        path.write_text(content, encoding="utf-8")
+
+
+def _merge_json_mcp(config_path: Path, server_entry: dict[str, Any]) -> bool:
+    if config_path.is_file():
+        backup = config_path.with_suffix(config_path.suffix + ".bak")
+        if not backup.exists():
+            backup.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(data, dict):
+            return False
+    else:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        return False
+    servers["agent-bus"] = server_entry
+    config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def _merge_codex_toml(config_path: Path, command: str, args: list[str]) -> bool:
+    if not config_path.is_file():
+        return False
+    raw = config_path.read_text(encoding="utf-8")
+    backup = config_path.with_suffix(".toml.bak")
+    if not backup.exists():
+        backup.write_text(raw, encoding="utf-8")
+
+    # Remove existing [mcp_servers.agent-bus] block if present
+    cleaned = re.sub(
+        r"\r?\n?\[mcp_servers\.agent-bus\]\r?\n(?:[^\[]*(?:\r?\n|$))*",
+        "\n",
+        raw,
+        flags=re.MULTILINE,
+    ).rstrip()
+
+    cmd_escaped = command.replace("'", "''")
+    args_json = json.dumps(args)
+    block = f"\n\n[mcp_servers.agent-bus]\ncommand = '{cmd_escaped}'\nargs = {args_json}\n"
+    config_path.write_text(cleaned + block, encoding="utf-8")
+    return True
+
+
+def configure_local_clients(repo_dir: Path, *, home_dir: Path | None = None) -> list[str]:
+    """Detect and wire agent-bus MCP entries into installed local AI tools."""
+    home = (home_dir or Path.home()).resolve()
+    cmd, base_args = resolve_mcp_command()
+    mcp_entry = {"command": cmd, "args": [*base_args, "mcp", "--repo", str(repo_dir)]}
+
+    configured: list[str] = []
+
+    # 1. Project-local .mcp.json (Claude Code / universal MCP discovery)
+    if _merge_json_mcp(repo_dir / ".mcp.json", mcp_entry):
+        configured.append(f"project:.mcp.json ({repo_dir / '.mcp.json'})")
+
+    # 2. Antigravity global config
+    if (home / ".gemini").is_dir():
+        agy_cfg = home / ".gemini" / "config" / "mcp_config.json"
+        if _merge_json_mcp(agy_cfg, mcp_entry):
+            configured.append(f"antigravity ({agy_cfg})")
+
+    # 3. Claude Code CLI (~/.claude.json)
+    claude_cli_cfg = home / ".claude.json"
+    if claude_cli_cfg.is_file() and _merge_json_mcp(claude_cli_cfg, mcp_entry):
+        configured.append(f"claude-code ({claude_cli_cfg})")
+
+    # 4. Claude Desktop
+    if os.name == "nt":
+        claude_desk_dir = home / "AppData" / "Roaming" / "Claude"
+    elif sys.platform == "darwin":
+        claude_desk_dir = home / "Library" / "Application Support" / "Claude"
+    else:
+        claude_desk_dir = home / ".config" / "Claude"
+    claude_desk_cfg = claude_desk_dir / "claude_desktop_config.json"
+    if claude_desk_dir.is_dir() and _merge_json_mcp(claude_desk_cfg, mcp_entry):
+        configured.append(f"claude-desktop ({claude_desk_cfg})")
+
+    # 5. OpenAI Codex (~/.codex/config.toml)
+    codex_cfg = home / ".codex" / "config.toml"
+    if codex_cfg.is_file() and _merge_codex_toml(codex_cfg, cmd, mcp_entry["args"]):
+        configured.append(f"codex ({codex_cfg})")
+
+    # 6. Cursor (~/.cursor/mcp.json)
+    if (home / ".cursor").is_dir():
+        cursor_cfg = home / ".cursor" / "mcp.json"
+        if _merge_json_mcp(cursor_cfg, mcp_entry):
+            configured.append(f"cursor ({cursor_cfg})")
+
+    return configured
+
+
+def _check_running_daemon(repo_dir: Path) -> dict[str, Any] | None:
+    manifest_path = repo_dir / ".agentbus" / "daemon.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        m = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        host = str(m.get("host") or "127.0.0.1")
+        port = int(m["port"])
+        pid = int(m.get("pid") or 0)
+        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=1.5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            if health.get("ok") and (not pid or not health.get("pid") or int(health["pid"]) == pid):
+                return m
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, http.client.HTTPException, urllib.error.URLError):
+        return None
+    return None
+
+
+def start_daemon_background(
+    repo_dir: Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 47320,
+    auth_token: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Ensure an AgentBus HTTP daemon + Web Dashboard is running in the background."""
+    existing = _check_running_daemon(repo_dir)
+    if existing is not None:
+        return {**existing, "alreadyRunning": True}
+
+    cmd, base_args = resolve_mcp_command()
+    exec_cmd = [cmd, *base_args, "serve", "--repo", str(repo_dir), "--host", host, "--port", str(port)]
+    if auth_token:
+        exec_cmd.extend(["--auth-token", auth_token])
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(repo_dir),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(exec_cmd, **popen_kwargs)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        running = _check_running_daemon(repo_dir)
+        if running is not None:
+            return {**running, "alreadyRunning": False}
+        if proc.poll() is not None:
+            raise RuntimeError(f"AgentBus background daemon exited unexpectedly (code={proc.returncode})")
+        time.sleep(0.2)
+    raise TimeoutError(f"Timed out waiting {timeout_s}s for AgentBus daemon startup")
+
+
+def run_auto_setup(
+    repo_dir: Path,
+    *,
+    home_dir: Path | None = None,
+    start_daemon: bool = True,
+    host: str = "127.0.0.1",
+    port: int = 47320,
+    auth_token: str | None = None,
+    open_browser: bool = False,
+) -> dict[str, Any]:
+    """Full zero-friction setup: init DB/docs, wire all local AI clients, and launch daemon."""
+    resolved = Path(repo_dir).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+
+    store = AgentBusStore(resolved)
+    store.set_memory(
+        key="agentbus.initialized",
+        value=f"Initialized AgentBus v{__version__} live multi-agent mediator.",
+        category="setup",
+        author="setup",
+        tags=["setup"],
+    )
+    store.close()
+
+    ensure_gitignore(resolved)
+
+    _append_section_if_missing(resolved / "AGENTS.md", "## Mandatory Loop for Every AI Agent", AGENTS_RULES)
+    _append_section_if_missing(resolved / "CLAUDE.md", "## Mandatory Loop for Every AI Agent", AGENTS_RULES)
+
+    cursor_rule_path = resolved / ".cursor" / "rules" / "agent-bus.mdc"
+    cursor_rule_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_rule_path.write_text(CURSOR_RULE, encoding="utf-8")
+
+    configured_clients = configure_local_clients(resolved, home_dir=home_dir)
+
+    daemon_info: dict[str, Any] | None = None
+    if start_daemon:
+        daemon_info = start_daemon_background(resolved, host=host, port=port, auth_token=auth_token)
+        if open_browser:
+            webbrowser.open(f"http://{daemon_info['host']}:{daemon_info['port']}/")
+
+    dashboard_url = (
+        f"http://{daemon_info['host']}:{daemon_info['port']}/"
+        if daemon_info
+        else None
+    )
+    mcp_http_url = (
+        f"http://{daemon_info['host']}:{daemon_info['port']}/mcp"
+        if daemon_info
+        else None
+    )
+
+    return {
+        "status": "DONE SETUP",
+        "ok": True,
+        "version": __version__,
+        "repo": str(resolved),
+        "dashboardUrl": dashboard_url,
+        "mcpHttpUrl": mcp_http_url,
+        "authToken": daemon_info.get("token") if daemon_info else None,
+        "daemonPid": daemon_info.get("pid") if daemon_info else None,
+        "configuredClients": configured_clients,
+        "filesCreated": [
+            str(resolved / "AGENTS.md"),
+            str(resolved / "CLAUDE.md"),
+            str(cursor_rule_path),
+            str(resolved / ".mcp.json"),
+        ],
+    }

@@ -105,15 +105,65 @@ TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "task_update",
-        "Update a task's status (open, in_progress, in_review, blocked, done, cancelled), summary, changed files, or blocker; optionally release agent path locks.",
+        "Update a task's status (open, in_progress, handoff_ready, in_review, blocked, done, cancelled), summary, changed files, or blocker; optionally release agent path locks.",
         {
             "taskId": {"type": "string"},
             "agentId": {"type": "string"},
-            "status": {"type": "string", "enum": ["open", "in_progress", "in_review", "blocked", "done", "cancelled"]},
+            "status": {"type": "string", "enum": ["open", "in_progress", "handoff_ready", "in_review", "blocked", "done", "cancelled"]},
             "summary": {"type": "string"},
             "filesChanged": {"type": "array", "items": {"type": "string"}},
             "blocker": {"type": "string"},
             "releaseClaims": {"type": "boolean", "default": False},
+        },
+        required=["taskId", "agentId"],
+    ),
+    _tool(
+        "task_checkpoint",
+        "Save an exact mid-work execution checkpoint (completed steps, remaining steps, current file/line, modified files, next action) so another agent can continue seamlessly if this session hits limits or stops.",
+        {
+            "taskId": {"type": "string"},
+            "agentId": {"type": "string"},
+            "progressPct": {"type": "integer", "default": 0},
+            "completedSteps": {"type": "array", "items": {"type": "string"}},
+            "remainingSteps": {"type": "array", "items": {"type": "string"}},
+            "currentFile": {"type": "string"},
+            "currentLocation": {"type": "string"},
+            "filesModified": {"type": "array", "items": {"type": "string"}},
+            "nextAction": {"type": "string"},
+            "verificationState": {"type": "string"},
+            "workingBranch": {"type": "string"},
+            "notes": {"type": "string"},
+        },
+        required=["taskId", "agentId"],
+    ),
+    _tool(
+        "task_handoff_on_limit",
+        "Call this immediately when hitting a rate limit, quota exhaustion, or context limit mid-task: saves the final checkpoint, transfers or releases file locks, marks the task handoff_ready, and sends an urgent exact-resume message to another agent or pool.",
+        {
+            "taskId": {"type": "string"},
+            "fromAgent": {"type": "string"},
+            "toAgent": {"type": "string", "default": "any"},
+            "limitReason": {"type": "string", "default": "rate_limit"},
+            "progressPct": {"type": "integer", "default": 0},
+            "completedSteps": {"type": "array", "items": {"type": "string"}},
+            "remainingSteps": {"type": "array", "items": {"type": "string"}},
+            "currentFile": {"type": "string"},
+            "currentLocation": {"type": "string"},
+            "filesModified": {"type": "array", "items": {"type": "string"}},
+            "nextAction": {"type": "string"},
+            "verificationState": {"type": "string"},
+            "workingBranch": {"type": "string"},
+            "notes": {"type": "string"},
+        },
+        required=["taskId", "fromAgent"],
+    ),
+    _tool(
+        "task_resume",
+        "Claim a handed-off or open task, acquire its workspace path locks, and get the complete exact-resume prompt, latest checkpoint, shared memory, and recent changelog.",
+        {
+            "taskId": {"type": "string"},
+            "agentId": {"type": "string"},
+            "ttlMinutes": {"type": "integer", "default": 30},
         },
         required=["taskId", "agentId"],
     ),
@@ -348,6 +398,44 @@ class HybridStoreRouter:
                     limit=int(args.get("limit") or 100),
                 )
             }
+        if name == "task_checkpoint":
+            return s.save_checkpoint(
+                task_id=str(args["taskId"]),
+                agent_id=str(args["agentId"]),
+                progress_pct=int(args.get("progressPct") or 0),
+                completed_steps=list(args.get("completedSteps") or []),
+                remaining_steps=list(args.get("remainingSteps") or []),
+                current_file=str(args.get("currentFile") or ""),
+                current_location=str(args.get("currentLocation") or ""),
+                files_modified=list(args.get("filesModified") or []),
+                next_action=str(args.get("nextAction") or ""),
+                verification_state=str(args.get("verificationState") or ""),
+                working_branch=str(args.get("workingBranch") or ""),
+                notes=str(args.get("notes") or ""),
+            )
+        if name == "task_handoff_on_limit":
+            return s.handoff_on_limit(
+                task_id=str(args["taskId"]),
+                from_agent=str(args["fromAgent"]),
+                to_agent=str(args.get("toAgent") or "any"),
+                limit_reason=str(args.get("limitReason") or "rate_limit"),
+                progress_pct=int(args.get("progressPct") or 0),
+                completed_steps=list(args.get("completedSteps") or []),
+                remaining_steps=list(args.get("remainingSteps") or []),
+                current_file=str(args.get("currentFile") or ""),
+                current_location=str(args.get("currentLocation") or ""),
+                files_modified=list(args.get("filesModified") or []),
+                next_action=str(args.get("nextAction") or ""),
+                verification_state=str(args.get("verificationState") or ""),
+                working_branch=str(args.get("workingBranch") or ""),
+                notes=str(args.get("notes") or ""),
+            )
+        if name == "task_resume":
+            return s.resume_task(
+                task_id=str(args["taskId"]),
+                agent_id=str(args["agentId"]),
+                ttl_minutes=int(args.get("ttlMinutes") or 30),
+            )
         if name == "paths_claim":
             return s.claim_paths(
                 agent_id=str(args["agentId"]),

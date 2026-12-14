@@ -18,6 +18,7 @@ sys.path.insert(0, str(SRC_DIR))
 from agent_bus.cli import main as cli_main
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter
 from agent_bus.server import create_http_server
+from agent_bus.setup_wizard import run_auto_setup
 from agent_bus.store import AgentBusStore, paths_overlap
 
 
@@ -238,6 +239,132 @@ class TestAgentBus(unittest.TestCase):
             try:
                 logs = s.recent_changelog(agent_id="codex-work")
                 self.assertTrue(any(ev["action"] == "relay.complete" for ev in logs))
+            finally:
+                s.close()
+
+    def test_checkpoint_limit_handoff_lock_transfer_and_exact_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            store = AgentBusStore(repo)
+            try:
+                store.register_agent(agent_id="claude-work", client="claude", account_label="work")
+                store.register_agent(agent_id="chatgpt-backup", client="chatgpt", account_label="plus")
+
+                task = store.create_task(
+                    title="Implement Stripe webhook verification",
+                    created_by="human",
+                    assigned_to="claude-work",
+                    priority="urgent",
+                    paths=["src/pay/**"],
+                )
+                store.claim_task(task_id=task["taskId"], agent_id="claude-work")
+                lock = store.claim_paths(agent_id="claude-work", paths=["src/pay/**"], reason="Stripe edits")
+                self.assertTrue(lock["granted"])
+
+                cp = store.save_checkpoint(
+                    task_id=task["taskId"],
+                    agent_id="claude-work",
+                    progress_pct=55,
+                    completed_steps=["Parsed Stripe-Signature header", "Added timestamp tolerance"],
+                    remaining_steps=["Compute HMAC-SHA256 digest", "Add unit tests"],
+                    current_file="src/pay/webhook.py",
+                    current_location="line 48: verify_signature",
+                    files_modified=["src/pay/webhook.py"],
+                    next_action="Compute HMAC-SHA256 digest and compare securely",
+                    verification_state="2 existing pay tests pass",
+                    working_branch="feat/stripe-webhook",
+                )
+                self.assertEqual(cp["progressPct"], 55)
+
+                # Agent A hits rate limit mid-work -> transfers locks and ships exact state
+                ho = store.handoff_on_limit(
+                    task_id=task["taskId"],
+                    from_agent="claude-work",
+                    to_agent="chatgpt-backup",
+                    limit_reason="rate_limit",
+                    progress_pct=55,
+                    completed_steps=cp["completedSteps"],
+                    remaining_steps=cp["remainingSteps"],
+                    current_file="src/pay/webhook.py",
+                    current_location="line 48: verify_signature",
+                    files_modified=["src/pay/webhook.py"],
+                    next_action="Compute HMAC-SHA256 digest and compare securely",
+                )
+                self.assertEqual(ho["task"]["status"], "handoff_ready")
+                self.assertIn("src/pay/**", ho["transferredPaths"])
+
+                agents = {a["agentId"]: a for a in store.list_agents()}
+                self.assertEqual(agents["claude-work"]["status"], "rate_limited")
+
+                inbox = store.read_inbox(agent_id="chatgpt-backup", unread_only=True)
+                self.assertTrue(any("LIMIT HANDOFF (55%)" in m["subject"] for m in inbox))
+
+                # Agent B resumes exactly where Agent A stopped
+                resumed = store.resume_task(task_id=task["taskId"], agent_id="chatgpt-backup")
+                self.assertEqual(resumed["task"]["status"], "in_progress")
+                self.assertEqual(resumed["task"]["claimedBy"], "chatgpt-backup")
+                self.assertIn("Compute HMAC-SHA256 digest", resumed["resumePrompt"])
+                self.assertIn("src/pay/webhook.py", resumed["resumePrompt"])
+                self.assertTrue((repo / ".agentbus" / "AGENTBUS_CHECKPOINTS.md").is_file())
+            finally:
+                store.close()
+
+    def test_setup_wizard_auto_configures_isolated_home_clients(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "sample-repo"
+            repo.mkdir()
+            fake_home = root / "home"
+            (fake_home / ".gemini").mkdir(parents=True)
+            (fake_home / ".cursor").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".claude.json").write_text('{"mcpServers": {"existing": {"command": "x"}}}', encoding="utf-8")
+            (fake_home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+
+            res = run_auto_setup(repo, home_dir=fake_home, start_daemon=False)
+            self.assertEqual(res["status"], "DONE SETUP")
+            self.assertTrue((repo / "AGENTS.md").is_file())
+            self.assertTrue((repo / "CLAUDE.md").is_file())
+            self.assertTrue((repo / ".cursor" / "rules" / "agent-bus.mdc").is_file())
+            self.assertTrue((repo / ".mcp.json").is_file())
+
+            claude_cfg = json.loads((fake_home / ".claude.json").read_text(encoding="utf-8"))
+            self.assertIn("existing", claude_cfg["mcpServers"])
+            self.assertIn("agent-bus", claude_cfg["mcpServers"])
+            self.assertTrue((fake_home / ".claude.json.bak").is_file())
+
+            agy_cfg = json.loads((fake_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("agent-bus", agy_cfg["mcpServers"])
+            codex_toml = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.agent-bus]", codex_toml)
+
+    def test_relay_auto_failover_on_rate_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            primary_cmd = f'"{sys.executable}" -c "import sys; print(\'Error: 429 rate limit exceeded\'); sys.exit(2)"'
+            fallback_cmd = f'"{sys.executable}" -c "import sys; data=sys.stdin.read(); assert \'RESUMING TASK\' in data; print(\'FALLBACK_DONE\')"'
+            rc = cli_main(
+                [
+                    "relay",
+                    "--repo",
+                    str(repo),
+                    "--agent",
+                    "claude-primary",
+                    "--cmd",
+                    primary_cmd,
+                    "--fallback-agent",
+                    "codex-backup",
+                    "--fallback-cmd",
+                    fallback_cmd,
+                    "--prompt",
+                    "Finish API handlers",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            s = AgentBusStore(repo)
+            try:
+                logs = s.recent_changelog(agent_id="codex-backup")
+                self.assertTrue(any(ev["action"] == "relay.failover_complete" for ev in logs))
             finally:
                 s.close()
 

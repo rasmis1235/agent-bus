@@ -103,10 +103,11 @@ def render_dashboard_html(session_token: str) -> str:
   .status-working {{ color: var(--amber); }}
   .status-online {{ color: var(--green); }}
   .status-blocked {{ color: var(--red); }}
+  .status-rate_limited {{ color: var(--red); }}
   .status-stale {{ color: var(--muted); }}
   .kanban {{
     display: grid;
-    grid-template-columns: repeat(5, minmax(170px, 1fr));
+    grid-template-columns: repeat(6, minmax(170px, 1fr));
     gap: 10px;
     overflow-x: auto;
   }}
@@ -258,7 +259,7 @@ async function refreshSnapshot() {{
       </div>
     `).join("") : '<div class="muted">No active path locks.</div>';
 
-    const statuses = ["open", "in_progress", "in_review", "blocked", "done"];
+    const statuses = ["open", "in_progress", "handoff_ready", "in_review", "blocked", "done"];
     const kb = document.getElementById("kanban-board");
     kb.innerHTML = statuses.map(st => {{
       const items = snap.tasks.filter(t => t.status === st);
@@ -272,9 +273,11 @@ async function refreshSnapshot() {{
             </div>
             <div style="font-weight:600;margin:4px 0;">${{esc(t.title)}}</div>
             <div class="muted">Owner: ${{esc(t.claimedBy || t.assignedTo)}}</div>
+            ${{t.summary ? `<div class="muted" style="margin-top:3px;">${{esc(t.summary)}}</div>` : ""}}
             ${{t.paths && t.paths.length ? `<div class="mono" style="margin-top:3px;">${{esc(t.paths.join(", "))}}</div>` : ""}}
             ${{st !== "done" ? `<div class="row" style="margin-top:6px;">
               <button class="mini secondary" onclick="markDone('${{esc(t.taskId)}}')">Done</button>
+              ${{st === "in_progress" ? `<button class="mini secondary" onclick="handoffTask('${{esc(t.taskId)}}', '${{esc(t.claimedBy || t.assignedTo)}}')">Handoff</button>` : ""}}
             </div>` : ""}}
           </div>
         `).join("")}}
@@ -294,6 +297,16 @@ async function refreshSnapshot() {{
     `).join("") : '<div class="muted">No cross-agent messages yet.</div>';
 
     const logEl = document.getElementById("changelog-list");
+    const cpHtml = (snap.checkpoints || []).slice(0, 6).map(cp => `
+      <div class="item" style="border-color: var(--amber);">
+        <div class="row">
+          <span class="mono">CHECKPOINT ${{esc(cp.taskId)}} · ${{cp.progressPct}}%</span>
+          <span class="badge">${{esc(cp.limitReason || "saved")}} · by ${{esc(cp.agentId)}}</span>
+        </div>
+        ${{cp.currentFile ? `<div class="mono" style="margin-top:3px;">At: ${{esc(cp.currentFile)}} ${{esc(cp.currentLocation)}}</div>` : ""}}
+        ${{cp.nextAction ? `<div style="margin-top:3px;">Next: ${{esc(cp.nextAction)}}</div>` : ""}}
+      </div>
+    `).join("");
     const memHtml = snap.memory.slice(0, 8).map(mem => `
       <div class="item">
         <div class="row">
@@ -312,7 +325,7 @@ async function refreshSnapshot() {{
         <div style="margin-top:3px;">${{esc(ev.summary)}}</div>
       </div>
     `).join("");
-    logEl.innerHTML = (memHtml + chHtml) || '<div class="muted">No memory or changelog entries yet.</div>';
+    logEl.innerHTML = (cpHtml + memHtml + chHtml) || '<div class="muted">No memory or changelog entries yet.</div>';
   }} catch (err) {{
     document.getElementById("last-sync").textContent = "Error: " + err.message;
   }}
@@ -333,6 +346,20 @@ async function createTask() {{
 
 async function markDone(taskId) {{
   await api("/api/tool/task_update", {{ taskId, agentId: "human", status: "done", releaseClaims: true }});
+  refreshSnapshot();
+}}
+
+async function handoffTask(taskId, fromAgent) {{
+  const toAgent = window.prompt("Hand off task " + taskId + " to which agentId? (leave 'any' for open pool)", "any");
+  if (toAgent === null) return;
+  const note = window.prompt("Optional next-action / handoff note:", "Continue where previous agent stopped.");
+  await api("/api/tool/task_handoff_on_limit", {{
+    taskId,
+    fromAgent: fromAgent || "unknown",
+    toAgent: (toAgent || "any").trim(),
+    limitReason: "manual_handoff",
+    nextAction: (note || "").trim()
+  }});
   refreshSnapshot();
 }}
 

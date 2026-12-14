@@ -4,72 +4,56 @@
 [![Release](https://img.shields.io/github/v/release/rasmis1235/agent-bus)](https://github.com/rasmis1235/agent-bus/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Live multi-agent mediator for Antigravity, Claude, ChatGPT, Cursor, Codex, and CLI/API agents working together on one repository.**
+**Live multi-agent mediator for Antigravity, Claude, ChatGPT, Cursor, Codex, and CLI/API agents working together on one repository — with one-command auto-setup and exact mid-work handoff when an agent hits limits.**
 
-Instead of copy-pasting handoffs across separate AI apps or letting two agents accidentally edit the same file at once, **`agent-bus`** provides a shared live coordination plane over **MCP (`stdio` + Streamable HTTP `/mcp`)**, **REST API**, **CLI**, and a built-in **Live Web Dashboard**.
+---
+
+## One-Prompt AI Self-Setup
+
+Hand **any** AI coding agent this repository and paste:
+
+> Install and configure AgentBus (`https://github.com/rasmis1235/agent-bus`) on this project using `pip install agent-bus` (or `pip install -e .` from source) and `agent-bus setup --repo . --open`, then reply with `DONE SETUP`, the Live Web Dashboard URL, and which local AI clients were connected.
+
+Running `agent-bus setup --repo . --open` automatically:
+1. Creates `.agentbus/` (SQLite WAL store + markdown mirrors), `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/agent-bus.mdc`, and `.mcp.json`.
+2. Detects and wires **`agent-bus`** into installed local AI tools (with `.bak` backups):
+   - **Antigravity** (`~/.gemini/config/mcp_config.json`)
+   - **Claude Code CLI** (`~/.claude.json`) & **Claude Desktop**
+   - **OpenAI Codex CLI/App** (`~/.codex/config.toml`)
+   - **Cursor** (`~/.cursor/mcp.json`)
+3. Launches the background **Live Web Dashboard + Streamable HTTP `/mcp` daemon** and prints **`"status": "DONE SETUP"`**.
 
 ---
 
 ## Key Features
 
-- **19 MCP Tools Across Any Client**: Works with Antigravity, Claude Code/Desktop, Cursor, ChatGPT (Streamable HTTP `/mcp`), or any custom script.
-- **Atomic Task Board & Cross-Agent Delegation**: Any agent can `task_create`, `task_claim` (atomic SQLite lock — two agents can never claim the same task), `task_delegate` (with automatic high-priority inbox handoff), and `task_update`.
-- **Workspace File/Path Locks (`paths_claim` / `paths_check`)**: Agents claim advisory exclusive or shared path patterns (`src/auth/**`, `tests/test_login.py`) with TTL expiry before editing, catching overlapping edits across agents cleanly.
-- **Cross-Agent Live Inbox (`message_send` / `message_inbox`)**: Direct `@agent` messages and `all` broadcasts with read acknowledgements — even between different logged-in accounts or CLIs.
-- **Persistent Shared Memory + Append-Only Changelog**: Backed by SQLite WAL (`bus.db`) and automatically mirrored to human-readable `.agentbus/MEMORY.md`, `.agentbus/AGENTBUS_CHANGELOG.md`, and `.agentbus/WORKSPACE_MAP.md`.
-- **Single-Call Startup Briefing (`repo_briefing`)**: Newly opened AI sessions see active agents, claimed paths, assigned tasks, unread inbox messages, shared decisions, and recent changes in one tool call.
-- **Zero-Dependency Live Web Dashboard**: Built-in dark-mode Kanban board, agent presence cards, path lock table, message stream, and human coordinator dispatch controls at `http://127.0.0.1:47320/`.
-- **Universal CLI Relay (`agent-bus relay`)**: Wrap logged-in local CLIs (`claude`, `codex`, `gemini`, `agy`, or custom API runners) with live briefing injection and automatic changelog recording.
+- **Chat With One Lead Agent — Or Let Every Peer Divide Tasks**:
+  - Talk to one agent (`task_create`, `task_delegate`) to split a feature into parallel tasks across Claude, ChatGPT, Antigravity, and Codex — or use the **Live Web Dashboard** as the human coordinator to assign tasks and message any agent directly.
+- **Exact Mid-Work Checkpoint & Rate-Limit Handoff**:
+  - Agents save live execution checkpoints (`task_checkpoint`: `progressPct`, `completedSteps`, `remainingSteps`, `currentFile`, `currentLocation`, `filesModified`, `nextAction`, `verificationState`).
+  - If an agent hits a usage/rate/context limit mid-task, `task_handoff_on_limit` atomically checkpoints progress, transfers or frees file locks, marks the task `handoff_ready`, and sends an urgent handoff envelope.
+  - The next agent or account calls `task_resume(taskId, agentId)` and immediately continues from the exact step and file line without redoing finished work.
+- **Automatic CLI Failover (`agent-bus relay --fallback-cmd`)**:
+  - Wrap external CLIs (`claude`, `codex`, `gemini`, `agy`) with `--fallback-agent` and `--fallback-cmd`; if the primary CLI hits rate/quota limits or exits non-zero, `agent-bus` automatically ships the checkpoint to the fallback agent and continues execution.
+- **22 MCP Tools + REST + Live Web UI (`http://127.0.0.1:47320/`)**:
+  - Workspace path locks (`paths_claim`/`paths_check`/`paths_release`), cross-agent inbox (`message_send`/`message_inbox`/`message_ack`), shared memory (`memory_set`/`memory_search`), changelog (`changelog_append`/`changelog_recent`), and 1-call `repo_briefing`.
 
 ---
 
-## Quick Start
+## CLI Cheat Sheet
 
-### 1. Install
 ```bash
-pip install agent-bus
-# or run without installing:
-uvx agent-bus --help
-```
+# 1. One-command full setup (init + detect AI clients + start detached dashboard)
+agent-bus setup --repo /path/to/repo --open
 
-### 2. Initialize a Repository
-```bash
-agent-bus init --repo .
-```
-Generates `.agentbus/`, `AGENTS.md` multi-agent hygiene rules, `.gitignore` rules for ephemeral DB/daemon state, and `.agentbus/client-configs.json`.
+# 2. Check live repo status / briefing
+agent-bus status --repo /path/to/repo
 
-### 3. Start the Live Mediator & Web Dashboard
-```bash
-agent-bus serve --repo . --open
-```
-Open `http://127.0.0.1:47320/` to watch agents register, claim paths, pass tasks, and update memory live — or create tasks and message agents directly as the human coordinator.
+# 3. Checkpoint, hand off on limit, and resume from CLI
+agent-bus checkpoint --repo . --agent claude-work --task-id T-1234 --progress 60 --current-file src/auth/login.py --next-action "Finish refresh endpoint"
+agent-bus handoff --repo . --agent claude-work --task-id T-1234 --to codex-backup --reason rate_limit --progress 60 --next-action "Finish refresh endpoint"
+agent-bus resume --repo . --agent codex-backup --task-id T-1234
 
-### 4. Connect Multiple AI Agents (`mcp.json`)
-
-**Claude Code / Desktop, Cursor, or Antigravity (`stdio`):**
-```json
-{
-  "mcpServers": {
-    "agent-bus": {
-      "command": "agent-bus",
-      "args": ["mcp", "--repo", "/path/to/your/repo"]
-    }
-  }
-}
-```
-*(When running `agent-bus mcp`, tool calls automatically proxy to the running `agent-bus serve` daemon if active, or read/write the shared SQLite WAL store directly when offline.)*
-
-**ChatGPT / Remote HTTP Clients (Streamable HTTP):**
-- Endpoint: `http://127.0.0.1:47320/mcp`
-- Header: `Authorization: Bearer <token printed by agent-bus serve>`
-
-**External CLI / Multi-Account Relay:**
-```bash
-agent-bus relay \
-  --repo . \
-  --agent claude-work \
-  --client claude \
-  --account work \
-  --cmd "claude -p {prompt}" \
-  --prompt "Check your assigned tasks in AgentBus and implement the auth tests."
+# 4. Run CLI agent with automatic rate-limit failover
+agent-bus relay --repo . --agent claude-work --cmd "claude -p {prompt}" --fallback-agent codex-backup --fallback-cmd "codex exec {prompt}" --prompt "Implement auth endpoints"
 ```

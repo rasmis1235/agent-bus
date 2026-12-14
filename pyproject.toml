@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bus"
-version = "0.1.0"
+version = "0.2.0"
 description = "Live multi-agent mediator for Antigravity, Claude, ChatGPT, Cursor, and CLI agents with atomic task handoffs, workspace path locks, cross-agent inbox, shared memory, changelog, MCP server, and live web dashboard."
 readme = "README.md"
 license = {text = "MIT"}
