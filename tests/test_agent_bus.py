@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -383,6 +384,36 @@ class TestAgentBus(unittest.TestCase):
                 self.assertTrue(any(ev["action"] == "relay.failover_complete" for ev in logs))
             finally:
                 s.close()
+
+    def test_wait_wakes_on_task_completion_or_inbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            store = AgentBusStore(repo)
+            try:
+                t = store.create_task(title="Async research", created_by="antigravity-lead", assigned_to="chatgpt")
+            finally:
+                store.close()
+
+            def worker_finish() -> None:
+                time.sleep(0.25)
+                ws = AgentBusStore(repo)
+                try:
+                    ws.update_task(task_id=t["taskId"], agent_id="chatgpt", status="done", summary="Research complete")
+                finally:
+                    ws.close()
+
+            th = threading.Thread(target=worker_finish, daemon=True)
+            th.start()
+            rc = cli_main([
+                "wait",
+                "--repo", str(repo),
+                "--agent", "antigravity-lead",
+                "--task-id", t["taskId"],
+                "--interval", "0.1",
+                "--timeout", "5.0",
+            ])
+            th.join(timeout=2)
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

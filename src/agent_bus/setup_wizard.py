@@ -152,10 +152,12 @@ def configure_local_clients(repo_dir: Path, *, home_dir: Path | None = None) -> 
         if _merge_json_mcp(agy_cfg, mcp_entry):
             configured.append(f"antigravity ({agy_cfg})")
 
-    # 3. Claude Code CLI (~/.claude.json)
+    # 3. Claude Code CLI (~/.claude.json) & fclaude FreeRoute wrapper
     claude_cli_cfg = home / ".claude.json"
     if claude_cli_cfg.is_file() and _merge_json_mcp(claude_cli_cfg, mcp_entry):
         configured.append(f"claude-code ({claude_cli_cfg})")
+        if shutil.which("fclaude"):
+            configured.append("fclaude (FreeRoute wrapper -> ~/.claude.json)")
 
     # 4. Claude Desktop
     if os.name == "nt":

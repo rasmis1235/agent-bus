@@ -7,6 +7,7 @@ import json
 import shlex
 import subprocess
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -507,6 +508,47 @@ def _cmd_relay(args: argparse.Namespace) -> int:
             router._store.close()
 
 
+def _cmd_wait(args: argparse.Namespace) -> int:
+    """Block cleanly until an inbox message arrives or a watched task hits a target status (reactive agent wakeup)."""
+    repo_dir = Path(args.repo).resolve()
+    deadline = time.monotonic() + max(0.5, float(args.timeout))
+    interval = max(0.1, float(args.interval))
+    target_statuses = {s.strip() for s in (args.statuses or ["done", "in_review", "handoff_ready", "blocked", "cancelled"]) if s.strip()}
+
+    while True:
+        router = HybridStoreRouter(repo_dir)
+        try:
+            brief = router.dispatch("repo_briefing", {"agentId": args.agent})
+            inbox = brief.get("myUnreadInbox", [])
+            if args.task_id:
+                matching_msgs = [m for m in inbox if m.get("taskId") == args.task_id]
+                all_tasks = router.dispatch("task_list", {"limit": 200}).get("tasks", [])
+                watched_task = next((t for t in all_tasks if t.get("taskId") == args.task_id), None)
+                if matching_msgs or (watched_task and watched_task.get("status") in target_statuses):
+                    print(
+                        json.dumps(
+                            {
+                                "event": "task_update_or_reply",
+                                "task": watched_task,
+                                "messages": matching_msgs or inbox,
+                            },
+                            indent=2,
+                        )
+                    )
+                    return 0
+            elif inbox:
+                print(json.dumps({"event": "inbox_message", "messages": inbox}, indent=2))
+                return 0
+        finally:
+            if router._store is not None:
+                router._store.close()
+
+        if time.monotonic() >= deadline:
+            print(json.dumps({"event": "timeout", "agentId": args.agent, "taskId": args.task_id or ""}))
+            return 124
+        time.sleep(interval)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-bus", description="Live multi-agent mediator for shared tasks, path locks, inbox, memory & changelog.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -670,6 +712,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--fallback-agent", default="", help="Agent ID to hand off to if primary hits limits")
     p_relay.add_argument("--fallback-cmd", default="", help="Fallback CLI command if primary hits rate limit / exits non-zero")
     p_relay.set_defaults(func=_cmd_relay)
+
+    p_wait = sub.add_parser("wait", help="Wait for an inbox message or task status transition (reactive wakeup for orchestrators)")
+    p_wait.add_argument("--repo", default=".")
+    p_wait.add_argument("--agent", required=True, help="Watching agentId e.g. antigravity-lead")
+    p_wait.add_argument("--task-id", default="", help="Optional taskId to watch")
+    p_wait.add_argument("--statuses", nargs="*", default=["done", "in_review", "handoff_ready", "blocked", "cancelled"])
+    p_wait.add_argument("--timeout", type=float, default=600.0)
+    p_wait.add_argument("--interval", type=float, default=1.0)
+    p_wait.set_defaults(func=_cmd_wait)
 
     return parser
 
