@@ -862,6 +862,117 @@ class TestAgentBus(unittest.TestCase):
             self.assertNotIn("csrfToken", safe_rt["antigravity"])
             self.assertTrue(safe_rt["antigravity"]["hasCsrfToken"])
 
+    def test_antigravity_idle_wake_and_workspace_isolation(self) -> None:
+        rpc_calls: list[tuple[str, dict[str, Any]]] = []
+        created_ev = threading.Event()
+        conv_state = {"runState": "RUN_STATE_IDLE"}
+
+        class MockAgyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = self.path.rsplit("/", 1)[-1]
+                rpc_calls.append((method, body))
+                if method == "ListConversations":
+                    resp = {"conversations": [{"id": "conv-idle", "state": {"runState": conv_state["runState"]}}]}
+                elif method == "CreateConversation":
+                    resp = {"conversation": {"id": "conv-woken-1"}}
+                    created_ev.set()
+                else:
+                    resp = {}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ls_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockAgyHandler)
+        ls_port = ls_srv.server_address[1]
+        threading.Thread(target=ls_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "target-repo"
+                other_repo = Path(tmp) / "other-repo"
+                repo.mkdir()
+                other_repo.mkdir()
+
+                store = AgentBusStore(repo)
+                store.register_agent(agent_id="antigravity-main", client="antigravity")
+                m0 = store.send_message(from_agent="codex", to_agent="antigravity-main", body="Check Nexarith metrics")
+                store.close()
+
+                # Hook invoked from an unrelated workspace must ignore and preserve target-repo runtime
+                other_res = evaluate_hook(
+                    repo,
+                    client="antigravity",
+                    event="PreInvocation",
+                    raw_stdin=json.dumps({"conversationId": "conv-other", "workspacePaths": [str(other_repo)]}),
+                )
+                self.assertEqual(other_res, {})
+
+                # Hook invoked from matching workspace injects the message cleanly
+                same_res = evaluate_hook(
+                    repo,
+                    client="antigravity",
+                    event="PreInvocation",
+                    raw_stdin=json.dumps({"conversationId": "conv-main", "workspacePaths": [str(repo)]}),
+                )
+                self.assertIn("injectSteps", same_res)
+                self.assertIn(m0["messageId"], same_res["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+                # Bind mock Antigravity ConversationService and test idle out-of-band wake
+                update_runtime(
+                    repo,
+                    "antigravity",
+                    {
+                        "lsAddress": f"127.0.0.1:{ls_port}",
+                        "csrfToken": "tok-123",
+                        "projectId": "proj-nex",
+                        "conversationId": "conv-idle",
+                        "autoWake": True,
+                    },
+                )
+                srv, _tok, dstore, manifest = create_http_server(repo, host="127.0.0.1", port=0, auth_token="t")
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    m1 = dstore.send_message(
+                        from_agent="codex-nexarith",
+                        to_agent="antigravity-main",
+                        subject="Reconcile throughput",
+                        body="Please reconcile tok/s denominator.",
+                    )
+                    self.assertTrue(created_ev.wait(timeout=5.0), f"CreateConversation not invoked; rpc_calls={rpc_calls}")
+                    methods = [m for m, _ in rpc_calls]
+                    self.assertIn("ListConversations", methods)
+                    self.assertIn("CreateConversation", methods)
+                    create_body = next(b for m, b in rpc_calls if m == "CreateConversation")
+                    self.assertEqual(create_body["projectId"], "proj-nex")
+                    self.assertIn(m1["messageId"], create_body["prompt"][0]["text"])
+
+                    deadline = time.monotonic() + 3.0
+                    delivs: list[dict[str, Any]] = []
+                    while time.monotonic() < deadline:
+                        delivs = dstore.list_deliveries(message_id=m1["messageId"])
+                        if delivs and delivs[0]["status"] == "delivered":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(delivs[0]["status"], "delivered")
+                    self.assertEqual(delivs[0]["channel"], "antigravity_conversation")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    dstore.close()
+                    if manifest.exists():
+                        manifest.unlink()
+        finally:
+            ls_srv.shutdown()
+            ls_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

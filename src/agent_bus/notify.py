@@ -105,24 +105,55 @@ def sanitized_runtime_view(repo_dir: Path) -> dict[str, Any]:
     return out
 
 
-def _record_runtime_from_hook(repo_dir: Path, client: str, payload: dict[str, Any]) -> None:
+def _workspace_matches(repo_dir: Path, workspace_paths: Any) -> bool:
+    """Return True if workspace_paths is omitted or includes repo_dir."""
+    if not isinstance(workspace_paths, list) or not workspace_paths:
+        return True
+    try:
+        repo_resolved = Path(repo_dir).resolve()
+    except OSError:
+        repo_resolved = Path(repo_dir)
+    repo_norm = str(repo_resolved).replace("\\", "/").rstrip("/").lower()
+    for wp in workspace_paths:
+        if not isinstance(wp, str) or not wp.strip():
+            continue
+        wp_norm = str(Path(wp)).replace("\\", "/").rstrip("/").lower()
+        if wp_norm == repo_norm:
+            return True
+    return False
+
+
+def _record_runtime_from_hook(repo_dir: Path, client: str, payload: dict[str, Any]) -> bool:
+    """Capture active client session metadata; return False if event belongs to another workspace."""
+    in_repo = _workspace_matches(repo_dir, payload.get("workspacePaths"))
     if client == "antigravity":
-        updates = {
-            "lsAddress": os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip(),
-            "csrfToken": os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip(),
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if not in_repo:
+            return False
+        updates: dict[str, Any] = {
+            "lsAddress": ls_addr,
+            "csrfToken": csrf,
             "projectId": os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip(),
             "conversationId": str(payload.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip(),
         }
+        if ls_addr and csrf:
+            updates["autoWake"] = True
         if any(updates.values()):
             update_runtime(repo_dir, "antigravity", updates)
     elif client == "codex":
+        if not in_repo:
+            return False
         tid = str(payload.get("thread_id") or payload.get("threadId") or payload.get("session_id") or "").strip()
         if tid:
-            update_runtime(repo_dir, "codex", {"threadId": tid})
+            update_runtime(repo_dir, "codex", {"threadId": tid, "autoWake": True})
     elif client == "claude":
+        if not in_repo:
+            return False
         sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         if sid:
-            update_runtime(repo_dir, "claude", {"sessionId": sid})
+            update_runtime(repo_dir, "claude", {"sessionId": sid, "autoWake": True})
+    return in_repo
 
 
 def find_codex_binary() -> str | None:
@@ -268,7 +299,8 @@ def evaluate_hook(
         except json.JSONDecodeError:
             payload = {}
 
-    _record_runtime_from_hook(resolved_repo, client, payload)
+    if not _record_runtime_from_hook(resolved_repo, client, payload):
+        return {}
 
     if client == "antigravity" and event == "Stop" and payload.get("continuationActive"):
         return {}
@@ -353,6 +385,22 @@ def _wake_codex_thread(repo_dir: Path, delivery: dict[str, Any], runtime: dict[s
         return False, "", f"codex queue exception: {exc}"
 
 
+def _agy_rpc(ls_addr: str, csrf: str, method: str, body: dict[str, Any]) -> dict[str, Any]:
+    req = urllib.request.Request(
+        f"http://{ls_addr}/product.v1.ConversationService/{method}",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8.0) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+
 def _wake_antigravity_conversation(repo_dir: Path, delivery: dict[str, Any], runtime: dict[str, Any]) -> tuple[bool, str, str]:
     agy_rt = runtime.get("antigravity") if isinstance(runtime.get("antigravity"), dict) else {}
     ls_addr = str(agy_rt.get("lsAddress") or "").strip()
@@ -360,38 +408,48 @@ def _wake_antigravity_conversation(repo_dir: Path, delivery: dict[str, Any], run
     if not ls_addr or not csrf:
         return False, "", "Antigravity ConversationService runtime not bound"
 
+    project_id = str(agy_rt.get("projectId") or "").strip()
+    conv_id = str(agy_rt.get("conversationId") or "").strip()
+
+    # Check if an Antigravity turn is already running in this project; if so, hooks deliver in-turn.
+    try:
+        if project_id:
+            convs = _agy_rpc(ls_addr, csrf, "ListConversations", {"projectId": project_id, "pageSize": 5})
+            for c in convs.get("conversations") or []:
+                st = str((c.get("state") or {}).get("runState") or "")
+                if st == "RUN_STATE_RUNNING":
+                    return True, f"antigravity_hook:active_turn ({c.get('id', '')})", ""
+        elif conv_id:
+            c = _agy_rpc(ls_addr, csrf, "GetConversation", {"conversationId": conv_id})
+            if str((c.get("state") or {}).get("runState") or "") == "RUN_STATE_RUNNING":
+                return True, f"antigravity_hook:active_turn ({conv_id})", ""
+    except Exception:  # noqa: BLE001
+        pass
+
     payload: dict[str, Any] = {
         "title": f"AgentBus Ping: {delivery.get('subject') or delivery['messageId']}",
         "tags": ["agent-bus", "auto-ping"],
         "prompt": [
             {
                 "text": (
-                    f"[AGENTBUS PING {delivery['messageId']}] From '{delivery['fromAgent']}' in {repo_dir}:\n"
+                    f"[AGENTBUS AUTO-PING {delivery['messageId']}] Target: '{delivery['targetAgent']}' | From: '{delivery['fromAgent']}'\n"
+                    f"Repository: {repo_dir}\n"
                     f"Subject: {delivery.get('subject')}\n"
-                    f"Body: {delivery.get('body')}\n\n"
-                    f"Handle this request on AgentBus and call message_ack(agentId='{delivery['targetAgent']}', messageIds=['{delivery['messageId']}'])."
+                    f"Message:\n{delivery.get('body')}\n\n"
+                    f"Instructions: Handle this message on AgentBus (call `repo_briefing(agentId='{delivery['targetAgent']}')`), "
+                    f"reply if requested using `message_send`, and acknowledge receipt via "
+                    f"`message_ack(agentId='{delivery['targetAgent']}', messageIds=['{delivery['messageId']}'])`."
                 )
             }
         ],
     }
-    if agy_rt.get("projectId"):
-        payload["projectId"] = str(agy_rt["projectId"])
+    if project_id:
+        payload["projectId"] = project_id
 
     try:
-        req = urllib.request.Request(
-            f"http://{ls_addr}/product.v1.ConversationService/CreateConversation",
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": csrf,
-            },
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            if 200 <= resp.status < 300:
-                return True, f"antigravity CreateConversation ({resp.status})", ""
-            return False, "", f"HTTP {resp.status}"
+        created = _agy_rpc(ls_addr, csrf, "CreateConversation", payload)
+        new_id = str((created.get("conversation") or {}).get("id") or "")
+        return True, f"antigravity CreateConversation ({new_id or 'ok'})", ""
     except Exception as exc:  # noqa: BLE001
         return False, "", f"ConversationService wake failed: {exc}"
 
@@ -548,7 +606,12 @@ def deliver_due_message(
 
     if any(tok in low_target for tok in CLIENT_ALIASES["antigravity"]):
         agy_cfg = runtime.get("antigravity") if isinstance(runtime.get("antigravity"), dict) else {}
-        if agy_cfg.get("autoSpawnConversation"):
+        wake_enabled = agy_cfg.get("autoWake")
+        if wake_enabled is None:
+            wake_enabled = agy_cfg.get("autoSpawnConversation")
+        if wake_enabled is None:
+            wake_enabled = bool(agy_cfg.get("lsAddress") and agy_cfg.get("csrfToken"))
+        if wake_enabled:
             ok, detail, err = _wake_antigravity_conversation(repo_dir, delivery, runtime)
             if ok:
                 return True, "antigravity_conversation", detail, ""
