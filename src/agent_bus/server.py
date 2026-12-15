@@ -15,7 +15,7 @@ from typing import Any
 
 from agent_bus import __version__
 from agent_bus.dashboard import render_dashboard_html
-from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter
+from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter, MCP_INSTRUCTIONS, TOOLS
 from agent_bus.notify import deliver_due_message, sanitized_runtime_view
 from agent_bus.store import AgentBusStore
 
@@ -214,6 +214,109 @@ def create_http_server(
                 )
                 return
 
+            if path == "/.well-known/agent-bus.json":
+                actual_port = self.server.server_address[1]
+                base = f"http://{host}:{actual_port}"
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "service": "agent-bus",
+                        "version": __version__,
+                        "repo": str(store.repo_dir),
+                        "repoName": store.repo_dir.name,
+                        "auth": {
+                            "type": "bearer" if token else "none",
+                            "manifestFile": str(store.repo_dir / ".agentbus" / "daemon.json"),
+                        },
+                        "endpoints": {
+                            "dashboard": f"{base}/",
+                            "health": f"{base}/api/health",
+                            "mcpHttp": f"{base}/mcp",
+                            "toolsBase": f"{base}/api/tool/",
+                            "eventsSse": f"{base}/api/events",
+                            "guide": f"{base}/guide",
+                        },
+                        "stdioMcp": {
+                            "command": "agent-bus",
+                            "args": ["mcp", "--repo", str(store.repo_dir)],
+                        },
+                        "quickstart": {
+                            "tool": "agent_onboard",
+                            "arguments": {"client": "<your-client>", "workingOn": "<your task>"},
+                            "instructions": MCP_INSTRUCTIONS,
+                        },
+                        "toolsCount": len(TOOLS),
+                    },
+                )
+                return
+
+            if path in {"/guide", "/llms.txt"}:
+                actual_port = self.server.server_address[1]
+                base = f"http://{host}:{actual_port}"
+                guide_md = (
+                    f"# AgentBus Universal AI Onboarding Guide (`{store.repo_dir.name}`)\n\n"
+                    f"- **Version:** `{__version__}`\n"
+                    f"- **Repository:** `{store.repo_dir}`\n"
+                    f"- **MCP Streamable HTTP:** `{base}/mcp`\n"
+                    f"- **REST Tool Endpoint:** `POST {base}/api/tool/<toolName>`\n"
+                    f"- **Dashboard:** `{base}/`\n"
+                    f"- **Stdio MCP Command:** `agent-bus mcp --repo \"{store.repo_dir}\"`\n\n"
+                    "## Authentication\n"
+                    f"Read the local Bearer token from `{store.repo_dir / '.agentbus' / 'daemon.json'}` (`token` field) and send `Authorization: Bearer <token>` on `/mcp`, `/api/tool/*`, `/api/snapshot`, `/api/events`.\n\n"
+                    "## Step 1: Self-Register & Onboard\n"
+                    "Call MCP tool `agent_onboard` (zero required arguments!) or REST:\n"
+                    "```json\n"
+                    "POST /api/tool/agent_onboard\n"
+                    '{"client": "your-ai-name", "role": "engineer", "workingOn": "Describe task"}\n'
+                    "```\n\n"
+                    f"{MCP_INSTRUCTIONS}\n\n"
+                    "## Available Tools\n"
+                    + "\n".join(f"- `{t['name']}`: {t['description']}" for t in TOOLS)
+                    + "\n"
+                ).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Length", str(len(guide_md)))
+                self.end_headers()
+                self.wfile.write(guide_md)
+                return
+
+            if path == "/mcp":
+                if not self._authorized(allow_query_token=True):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                seq = store.latest_event_seq()
+                try:
+                    hello = {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": {"level": "info", "logger": "agent-bus", "data": {"ready": True, "seq": seq}},
+                    }
+                    self.wfile.write(f"event: message\ndata: {json.dumps(hello)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while not stop_event.is_set():
+                        evs = store.get_events_since(since_seq=seq, limit=50)
+                        if evs:
+                            for ev in evs:
+                                seq = max(seq, int(ev["seq"]))
+                                payload = {
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/resources/updated",
+                                    "params": {"uri": "agentbus://inbox/all", "event": ev},
+                                }
+                                self.wfile.write(f"event: message\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        with store._event_cv:
+                            store._event_cv.wait(timeout=1.0)
+                except (OSError, BrokenPipeError):
+                    return
+                return
+
             if path == "/api/deliveries":
                 if not self._authorized():
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
@@ -280,6 +383,16 @@ def create_http_server(
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
 
+        def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if not self._authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                return
+            if path == "/mcp":
+                self._send_json(HTTPStatus.OK, {"ok": True, "closed": True})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
             if not self._authorized():
@@ -317,6 +430,16 @@ def create_http_server(
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                 return
 
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
+        def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if not self._authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                return
+            if path == "/mcp":
+                self._send_json(HTTPStatus.OK, {"ok": True, "closed": True})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
 
     srv: AgentBusHTTPServer | None = None

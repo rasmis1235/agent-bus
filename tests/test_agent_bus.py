@@ -24,7 +24,8 @@ from agent_bus.cli import main as cli_main
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter
 from agent_bus.notify import discover_codex_thread, evaluate_hook, update_runtime
 from agent_bus.server import create_http_server
-from agent_bus.setup_wizard import run_auto_setup
+from agent_bus.service import install_autostart_service, service_status, uninstall_autostart_service
+from agent_bus.setup_wizard import build_universal_connect_info, run_auto_setup
 from agent_bus.store import AgentBusStore, paths_overlap
 
 
@@ -744,7 +745,12 @@ class TestAgentBus(unittest.TestCase):
             repo = Path(tmp)
             init_store = AgentBusStore(repo)
             init_store.close()
-            env = {**dict(__import__("os").environ), "PYTHONPATH": str(SRC_DIR), "PYTHONUNBUFFERED": "1"}
+            env = {
+                **dict(__import__("os").environ),
+                "PYTHONPATH": str(SRC_DIR),
+                "PYTHONUNBUFFERED": "1",
+                "AGENTBUS_AUTO_START": "0",
+            }
             proc = subprocess.Popen(
                 [sys.executable, "-u", "-m", "agent_bus", "mcp", "--repo", str(repo)],
                 stdin=subprocess.PIPE,
@@ -972,6 +978,85 @@ class TestAgentBus(unittest.TestCase):
         finally:
             ls_srv.shutdown()
             ls_srv.server_close()
+
+    def test_universal_onboarding_mcp_instructions_guide_and_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "universal-repo"
+            fake_home = root / "home"
+            (repo / ".vscode").mkdir(parents=True)
+            (fake_home / ".codeium" / "windsurf").mkdir(parents=True)
+            (fake_home / ".config" / "opencode").mkdir(parents=True)
+            (fake_home / ".gemini").mkdir(parents=True)
+
+            # Auto setup wires Windsurf, VS Code, OpenCode, Gemini + autostart service cleanly
+            res = run_auto_setup(repo, home_dir=fake_home, start_daemon=False, install_service=True)
+            self.assertTrue(res["autostartService"]["autostart"])
+            self.assertTrue((fake_home / ".codeium" / "windsurf" / "mcp_config.json").is_file())
+            self.assertTrue((repo / ".vscode" / "mcp.json").is_file())
+            self.assertTrue((fake_home / ".config" / "opencode" / "opencode.json").is_file())
+
+            svc_st = service_status(repo, home_dir=fake_home)
+            self.assertTrue(svc_st["autostartInstalled"])
+            un_res = uninstall_autostart_service(repo, home_dir=fake_home, stop_now=False)
+            self.assertTrue(un_res["removed"])
+            self.assertFalse(service_status(repo, home_dir=fake_home)["autostartInstalled"])
+
+            srv, tok, store, manifest = create_http_server(repo, host="127.0.0.1", port=0, auth_token="uni-secret-tok")
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                # 1. Unauthenticated /.well-known/agent-bus.json and /guide never leak bearer token
+                wk_raw = urllib.request.urlopen(f"http://127.0.0.1:{port}/.well-known/agent-bus.json", timeout=3).read().decode()
+                self.assertNotIn("uni-secret-tok", wk_raw)
+                wk = json.loads(wk_raw)
+                self.assertEqual(wk["quickstart"]["tool"], "agent_onboard")
+
+                guide_raw = urllib.request.urlopen(f"http://127.0.0.1:{port}/guide", timeout=3).read().decode()
+                self.assertIn("agent_onboard", guide_raw)
+                self.assertIn("/mcp", guide_raw)
+                self.assertNotIn("uni-secret-tok", guide_raw)
+
+                # 2. MCP initialize returns instructions & prompts capability, agent_onboard works with zero args
+                mcp_app = AgentBusMcpApp(HybridStoreRouter(repo, direct_store=store))
+                init_res = mcp_app.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                assert init_res is not None
+                self.assertIn("agent_onboard", init_res["result"]["instructions"])
+                self.assertIn("prompts", init_res["result"]["capabilities"])
+
+                prompts = mcp_app.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {}})
+                assert prompts is not None
+                self.assertTrue(any(p["name"] == "agentbus_quickstart" for p in prompts["result"]["prompts"]))
+
+                got_p = mcp_app.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "agentbus_quickstart", "arguments": {"client": "windsurf"}}}
+                )
+                assert got_p is not None
+                self.assertIn("agent_onboard", got_p["result"]["messages"][0]["content"]["text"])
+
+                onboarded = mcp_app.call_tool("agent_onboard", {"client": "windsurf", "workingOn": "Add telemetry"})
+                self.assertTrue(onboarded["ok"])
+                self.assertTrue(onboarded["agentId"].startswith("windsurf-"))
+                self.assertIn("agent_register", onboarded["availableTools"])
+
+                # 3. Verify Streamable HTTP GET /mcp SSE opens cleanly with bearer auth
+                mcp_sse_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/mcp?token={tok}",
+                )
+                with urllib.request.urlopen(mcp_sse_req, timeout=3) as sresp:
+                    first_line = sresp.readline().decode()
+                    second_line = sresp.readline().decode()
+                    self.assertIn("event: message", first_line)
+                    self.assertIn("notifications/message", second_line)
+
+                info = build_universal_connect_info(repo, port=port)
+                self.assertIn("agent_onboard", info["universalPrompt"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                store.close()
+                if manifest.exists():
+                    manifest.unlink()
 
 
 if __name__ == "__main__":

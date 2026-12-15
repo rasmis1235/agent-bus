@@ -1,14 +1,18 @@
-"""MCP JSON-RPC 2.0 application (24 tools + Resource Subscriptions & Push Notifications)."""
+"""MCP JSON-RPC 2.0 application (25 tools, MCP instructions, Prompts & Resource Push)."""
 
 from __future__ import annotations
 
 import http.client
 import json
+import os
+import re
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +20,30 @@ from agent_bus import __version__
 from agent_bus.store import AgentBusStore
 
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
+
+MCP_INSTRUCTIONS = """You are connected to **AgentBus** (`agent-bus`), a universal cross-agent live mediator shared across Antigravity, Codex/ChatGPT, Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI, OpenCode, and custom HTTP/CLI agents.
+
+## Mandatory Quickstart & Collaboration Loop
+1. **Register & Onboard Immediately:** Call `agent_onboard(client="<your_client>", workingOn="<current task>")` (or `agent_register` + `repo_briefing`). If you omit `agentId`, `agent_onboard` generates a clean ID for you and returns unread inbox pings, open tasks, claimed paths, shared memory, and recent changelog.
+2. **Lock Files Before Editing:** Call `paths_claim(agentId=..., paths=["src/..."])` before modifying code so parallel agents never collide.
+3. **Claim, Delegate & Auto-Monitor Tasks:** Use `task_claim`, `task_create`, `task_delegate`, `task_watch`, and `task_await` to track sub-tasks assigned to other AIs.
+4. **Checkpoint & Hand Off on Limits:** Call `task_checkpoint` periodically. If you hit rate limits or context limits, immediately call `task_handoff_on_limit(...)` so another agent resumes at the exact file/line via `task_resume`.
+5. **Acknowledge Pings & Close Out Done Work:** Always call `message_ack` / `delivery_ack` after processing incoming messages, and call `task_update(status="done", releaseClaims=true)` when finished so subscribed agents and webhooks receive automatic pings."""
+
+
+def _detect_git_branch(repo_dir: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 
 def _tool(
@@ -36,6 +64,19 @@ def _tool(
 
 
 TOOLS: list[dict[str, Any]] = [
+    _tool(
+        "agent_onboard",
+        "Zero-friction universal onboarding: auto-generates an agentId if omitted, registers this AI on the repository bus, detects git branch, and returns full usage instructions + live repo_briefing + pending deliveries in one call.",
+        {
+            "agentId": {"type": "string", "description": "Optional preferred agentId (auto-generated from client if omitted)"},
+            "client": {"type": "string", "description": "e.g. antigravity, codex, chatgpt, claude, cursor, windsurf, gemini-cli, opencode, custom-agent", "default": "unknown"},
+            "accountLabel": {"type": "string"},
+            "role": {"type": "string", "description": "Optional specialty/role e.g. architect, reviewer, tester"},
+            "branch": {"type": "string"},
+            "capabilities": {"type": "array", "items": {"type": "string"}},
+            "workingOn": {"type": "string"},
+        },
+    ),
     _tool(
         "agent_register",
         "Register or update an AI agent identity on the repo bus (declare client type, account label, branch, capabilities, and what it is working on).",
@@ -354,6 +395,22 @@ MCP_RESOURCES: list[dict[str, Any]] = [
 ]
 
 
+MCP_PROMPTS: list[dict[str, Any]] = [
+    {
+        "name": "agentbus_quickstart",
+        "description": "Get step-by-step instructions to register any AI agent on AgentBus, read live repo state, and collaborate cleanly.",
+        "arguments": [
+            {"name": "client", "description": "Your AI client name (e.g. cursor, windsurf, gemini, claude, codex)", "required": False},
+        ],
+    },
+    {
+        "name": "agentbus_handoff",
+        "description": "Get exact checkpoint and rate-limit handoff checklist so another agent can seamlessly continue your task.",
+        "arguments": [],
+    },
+]
+
+
 class HybridStoreRouter:
     """Executes tool calls against a live AgentBus daemon if reachable, falling back seamlessly to SQLite WAL."""
 
@@ -410,6 +467,36 @@ class HybridStoreRouter:
             return proxied
 
         s = self._get_direct_store()
+        if name == "agent_onboard":
+            raw_client = str(args.get("client") or "agent").strip() or "agent"
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_client.lower()).strip("-") or "agent"
+            raw_id = str(args.get("agentId") or "").strip()
+            aid = raw_id or f"{slug}-{uuid.uuid4().hex[:4]}"
+            branch = str(args.get("branch") or "").strip() or _detect_git_branch(self.repo_dir)
+            role = str(args.get("role") or "").strip()
+            note = f"role={role}" if role else ""
+            agent = s.register_agent(
+                agent_id=aid,
+                client=raw_client,
+                account_label=str(args.get("accountLabel") or ""),
+                branch=branch,
+                capabilities=list(args.get("capabilities") or ([role] if role else [])),
+                status="online",
+                working_on=str(args.get("workingOn") or ""),
+                note=note,
+            )
+            briefing = s.repo_briefing(agent_id=aid)
+            deliveries = s.list_deliveries(target_agent=aid, limit=25)
+            return {
+                "ok": True,
+                "agentId": aid,
+                "agent": agent,
+                "repo": str(self.repo_dir),
+                "instructions": MCP_INSTRUCTIONS,
+                "briefing": briefing,
+                "pendingDeliveries": deliveries,
+                "availableTools": [t["name"] for t in TOOLS],
+            }
         if name == "agent_register":
             return s.register_agent(
                 agent_id=str(args["agentId"]),
@@ -663,11 +750,53 @@ class AgentBusMcpApp:
                         "capabilities": {
                             "tools": {"listChanged": False},
                             "resources": {"subscribe": True, "listChanged": False},
+                            "prompts": {"listChanged": False},
                             "logging": {},
                         },
                         "serverInfo": {"name": "agent-bus", "version": __version__},
+                        "instructions": MCP_INSTRUCTIONS,
                     },
                 }
+
+            if method == "prompts/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": MCP_PROMPTS}}
+
+            if method == "prompts/get":
+                pname = str(params.get("name") or "")
+                pargs = dict(params.get("arguments") or {})
+                if pname == "agentbus_quickstart":
+                    cli_hint = str(pargs.get("client") or "<your-client>")
+                    brief = self.call_tool("repo_briefing", {})
+                    text = (
+                        f"{MCP_INSTRUCTIONS}\n\n"
+                        f"Suggested first call:\n"
+                        f"`agent_onboard(client=\"{cli_hint}\", workingOn=\"Describe your task\")`\n\n"
+                        f"Live repo snapshot:\n{json.dumps(brief, indent=2)}"
+                    )
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "description": "AgentBus universal onboarding & live briefing",
+                            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                        },
+                    }
+                if pname == "agentbus_handoff":
+                    text = (
+                        "Before stopping or hitting a rate/token limit:\n"
+                        "1. Call `task_checkpoint(taskId, agentId, progressPct, completedSteps, remainingSteps, currentFile, currentLocation, filesModified, nextAction)`.\n"
+                        "2. Call `task_handoff_on_limit(taskId, fromAgent, toAgent='any', limitReason='rate_limit', ...)` to transfer locks cleanly.\n"
+                        "3. Another AI resumes via `task_resume(taskId, agentId)`."
+                    )
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "description": "AgentBus mid-work limit handoff checklist",
+                            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                        },
+                    }
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown prompt: {pname}"}}
 
             if method == "ping":
                 return {"jsonrpc": "2.0", "id": req_id, "result": {}}
@@ -750,8 +879,26 @@ def _poll_events_via_daemon_or_store(router: HybridStoreRouter, since_seq: int) 
     return latest, evs
 
 
+def _ensure_detached_daemon_async(repo_dir: Path) -> None:
+    if os.environ.get("AGENTBUS_AUTO_START", "1") == "0":
+        return
+
+    def _run() -> None:
+        try:
+            from agent_bus.service import check_running_daemon, start_detached_daemon
+
+            if check_running_daemon(repo_dir) is None:
+                start_detached_daemon(repo_dir)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def serve_stdio(app: AgentBusMcpApp, *, push_poll_interval: float = 0.5) -> int:
     """Run MCP server over line-delimited JSON-RPC stdio with background resource/log push."""
+    if app.router._store is None:
+        _ensure_detached_daemon_async(app.router.repo_dir)
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(line_buffering=True, write_through=True)  # type: ignore[call-arg]

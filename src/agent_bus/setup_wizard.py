@@ -2,33 +2,34 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
 
 from agent_bus import __version__
 from agent_bus.notify import discover_codex_thread, find_codex_binary, update_runtime
+from agent_bus.service import (
+    check_running_daemon as _check_running_daemon,
+    install_autostart_service,
+    resolve_agent_bus_cli as resolve_mcp_command,
+    start_detached_daemon as start_daemon_background,
+)
 from agent_bus.store import AgentBusStore
 
 AGENTS_RULES = """# Multi-Agent Collaboration Rules (AgentBus)
 
-This repository uses **AgentBus** (`agent-bus`) as a live mediator across Antigravity, Claude, ChatGPT, Cursor, Codex, and CLI agents.
+This repository uses **AgentBus** (`agent-bus`) as an always-on live mediator across Antigravity, Claude, ChatGPT/Codex, Cursor, Windsurf, Gemini CLI, OpenCode, VS Code, and custom CLI/HTTP agents.
 
 ## Mandatory Loop for Every AI Agent
 
-1. **Register & Read Live Briefing First**
-   - Call `agent_register` (`agentId`, `client`, `accountLabel`, `branch`, `workingOn`).
-   - Call `repo_briefing(agentId=...)` to inspect active agents, claimed files, open or `handoff_ready` tasks, unread inbox messages, checkpoints, shared memory, and changelog.
+1. **Onboard, Register & Read Live Briefing First**
+   - Call `agent_onboard(client="<your_client>", workingOn="<summary>")` (or `agent_register` + `repo_briefing`) immediately when starting so you register your identity, learn active locks/tasks, and read incoming unread pings.
+   - HTTP/API agents can read `http://127.0.0.1:47320/guide` or `/.well-known/agent-bus.json` for connection instructions.
 2. **Claim, Delegate & Monitor Tasks (`task_claim` / `task_create` / `task_delegate` / `task_await`)**
    - Pick up `handoff_ready` work with `task_resume(taskId, agentId)` so you continue from the exact checkpoint and file location.
    - Break large requests into sub-tasks (`task_create`, `task_delegate`) so other connected agents can work in parallel.
@@ -38,28 +39,17 @@ This repository uses **AgentBus** (`agent-bus`) as a live mediator across Antigr
 4. **Checkpoint & Hand Off Cleanly If Hitting Limits (`task_checkpoint` / `task_handoff_on_limit`)**
    - Periodically save progress with `task_checkpoint`.
    - If you hit a usage limit, quota exhaustion, or context limit mid-task, call `task_handoff_on_limit(...)` immediately with `completedSteps`, `remainingSteps`, `currentFile`, `currentLocation`, `filesModified`, `nextAction`, and `limitReason` so another agent or account continues seamlessly without losing work.
-5. **Close Out Done Tasks (Triggers Auto-Ping)**
-   - Call `memory_set` for key architectural decisions, and `task_update(taskId, agentId, status="done", releaseClaims=true)` — AgentBus **automatically pings** the task creator and all subscribed watchers (`task_watch`), plus pushes live SSE alerts and registered webhooks/CLI wakes.
+5. **Acknowledge Pings & Close Out Done Tasks (Triggers Auto-Ping)**
+   - Call `message_ack` / `delivery_ack` after processing incoming messages.
+   - Call `memory_set` for key architectural decisions, and `task_update(taskId, agentId, status="done", releaseClaims=true)` — AgentBus **automatically pings** the task creator and all subscribed watchers (`task_watch`), plus pushes live SSE alerts and client wake notifications.
 """
 
 CURSOR_RULE = """---
 description: Coordinate with other AI agents on this repo via AgentBus MCP
 alwaysApply: true
 ---
-Before editing files or picking work, call `agent_register` and `repo_briefing` on the `agent-bus` MCP server. When assigning tasks to another agent, call `task_await` or run `agent-bus wait` to monitor completion automatically. Claim file locks (`paths_claim`), save checkpoints (`task_checkpoint`), call `task_handoff_on_limit` if hitting limits, and finish with `task_update(status="done")` to auto-ping watchers.
+Before editing files or picking work, call `agent_onboard` (or `agent_register` + `repo_briefing`) on the `agent-bus` MCP server. When assigning tasks to another agent, call `task_await` or run `agent-bus wait` to monitor completion automatically. Claim file locks (`paths_claim`), save checkpoints (`task_checkpoint`), call `task_handoff_on_limit` if hitting limits, call `message_ack` on processed pings, and finish with `task_update(status="done")` to auto-ping watchers.
 """
-
-
-def resolve_mcp_command() -> tuple[str, list[str]]:
-    """Resolve the most reliable agent-bus launch command on this OS."""
-    found = shutil.which("agent-bus")
-    if found:
-        return found, []
-    scripts_dir = Path(sys.executable).resolve().parent
-    candidate = scripts_dir / ("agent-bus.exe" if os.name == "nt" else "agent-bus")
-    if candidate.is_file():
-        return str(candidate), []
-    return sys.executable, ["-m", "agent_bus"]
 
 
 def ensure_gitignore(repo_dir: Path) -> None:
@@ -215,7 +205,7 @@ def _append_section_if_missing(path: Path, marker: str, content: str) -> None:
         path.write_text(content, encoding="utf-8")
 
 
-def _merge_json_mcp(config_path: Path, server_entry: dict[str, Any]) -> bool:
+def _merge_json_mcp(config_path: Path, server_entry: dict[str, Any], *, root_key: str = "mcpServers") -> bool:
     if config_path.is_file():
         backup = config_path.with_suffix(config_path.suffix + ".bak")
         if not backup.exists():
@@ -230,7 +220,7 @@ def _merge_json_mcp(config_path: Path, server_entry: dict[str, Any]) -> bool:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         data = {}
 
-    servers = data.setdefault("mcpServers", {})
+    servers = data.setdefault(root_key, {})
     if not isinstance(servers, dict):
         return False
     servers["agent-bus"] = server_entry
@@ -314,68 +304,59 @@ def configure_local_clients(repo_dir: Path, *, home_dir: Path | None = None) -> 
         if _merge_json_mcp(cursor_cfg, mcp_entry):
             configured.append(f"cursor ({cursor_cfg})")
 
+    # 7. Gemini CLI (~/.gemini/settings.json)
+    gemini_settings = home / ".gemini" / "settings.json"
+    if gemini_settings.is_file() and _merge_json_mcp(gemini_settings, mcp_entry):
+        configured.append(f"gemini-cli ({gemini_settings})")
+
+    # 8. Windsurf (~/.codeium/windsurf/mcp_config.json)
+    windsurf_dir = home / ".codeium" / "windsurf"
+    if windsurf_dir.is_dir():
+        ws_cfg = windsurf_dir / "mcp_config.json"
+        if _merge_json_mcp(ws_cfg, mcp_entry):
+            configured.append(f"windsurf ({ws_cfg})")
+
+    # 9. VS Code (.vscode/mcp.json when .vscode exists)
+    if (repo_dir / ".vscode").is_dir():
+        vscode_cfg = repo_dir / ".vscode" / "mcp.json"
+        if _merge_json_mcp(vscode_cfg, {"type": "stdio", **mcp_entry}, root_key="servers"):
+            configured.append(f"vscode ({vscode_cfg})")
+
+    # 10. OpenCode (~/.config/opencode/opencode.json)
+    opencode_dir = home / ".config" / "opencode"
+    if opencode_dir.is_dir():
+        oc_cfg = opencode_dir / "opencode.json"
+        oc_entry = {"type": "local", "command": [mcp_entry["command"], *mcp_entry["args"]], "enabled": True}
+        if _merge_json_mcp(oc_cfg, oc_entry, root_key="mcp"):
+            configured.append(f"opencode ({oc_cfg})")
+
     return configured
 
 
-def _check_running_daemon(repo_dir: Path) -> dict[str, Any] | None:
-    manifest_path = repo_dir / ".agentbus" / "daemon.json"
-    if not manifest_path.is_file():
-        return None
-    try:
-        m = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        host = str(m.get("host") or "127.0.0.1")
-        port = int(m["port"])
-        pid = int(m.get("pid") or 0)
-        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=1.5) as resp:
-            health = json.loads(resp.read().decode("utf-8"))
-            if health.get("ok") and (not pid or not health.get("pid") or int(health["pid"]) == pid):
-                return m
-    except (OSError, ValueError, KeyError, json.JSONDecodeError, http.client.HTTPException, urllib.error.URLError):
-        return None
-    return None
-
-
-def start_daemon_background(
-    repo_dir: Path,
-    *,
-    host: str = "127.0.0.1",
-    port: int = 47320,
-    auth_token: str | None = None,
-    timeout_s: float = 10.0,
-) -> dict[str, Any]:
-    """Ensure an AgentBus HTTP daemon + Web Dashboard is running in the background."""
-    existing = _check_running_daemon(repo_dir)
-    if existing is not None:
-        return {**existing, "alreadyRunning": True}
-
+def build_universal_connect_info(repo_dir: Path, *, port: int = 47320) -> dict[str, Any]:
+    """Generate universal copy-paste configs & prompt so any AI client can connect."""
+    resolved = Path(repo_dir).resolve()
     cmd, base_args = resolve_mcp_command()
-    exec_cmd = [cmd, *base_args, "serve", "--repo", str(repo_dir), "--host", host, "--port", str(port)]
-    if auth_token:
-        exec_cmd.extend(["--auth-token", auth_token])
-
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(repo_dir),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+    args = [*base_args, "mcp", "--repo", str(resolved)]
+    http_base = f"http://127.0.0.1:{port}"
+    return {
+        "repo": str(resolved),
+        "stdioMcp": {"command": cmd, "args": args},
+        "mcpServersJson": {"mcpServers": {"agent-bus": {"command": cmd, "args": args}}},
+        "vscodeMcpJson": {"servers": {"agent-bus": {"type": "stdio", "command": cmd, "args": args}}},
+        "codexToml": f"[mcp_servers.agent-bus]\ncommand = '{cmd}'\nargs = {json.dumps(args)}",
+        "streamableHttp": {
+            "url": f"{http_base}/mcp",
+            "guideUrl": f"{http_base}/guide",
+            "wellKnownUrl": f"{http_base}/.well-known/agent-bus.json",
+            "tokenFile": str(resolved / ".agentbus" / "daemon.json"),
+        },
+        "universalPrompt": (
+            f'Connect to AgentBus for "{resolved}" via the `agent-bus` MCP server '
+            f"(or HTTP {http_base}/guide). Call `agent_onboard(client=\"<your-name>\", workingOn=\"<task>\")` "
+            "first to register yourself, read unread pings and active file locks, and follow the returned instructions."
+        ),
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = (
-            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    proc = subprocess.Popen(exec_cmd, **popen_kwargs)
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        running = _check_running_daemon(repo_dir)
-        if running is not None:
-            return {**running, "alreadyRunning": False}
-        if proc.poll() is not None:
-            raise RuntimeError(f"AgentBus background daemon exited unexpectedly (code={proc.returncode})")
-        time.sleep(0.2)
-    raise TimeoutError(f"Timed out waiting {timeout_s}s for AgentBus daemon startup")
 
 
 def run_auto_setup(
@@ -383,19 +364,20 @@ def run_auto_setup(
     *,
     home_dir: Path | None = None,
     start_daemon: bool = True,
+    install_service: bool = True,
     host: str = "127.0.0.1",
     port: int = 47320,
     auth_token: str | None = None,
     open_browser: bool = False,
 ) -> dict[str, Any]:
-    """Full zero-friction setup: init DB/docs, wire all local AI clients, and launch daemon."""
+    """Full zero-friction setup: init DB/docs, wire all local AI clients, install autostart service, and launch daemon."""
     resolved = Path(repo_dir).resolve()
     resolved.mkdir(parents=True, exist_ok=True)
 
     store = AgentBusStore(resolved)
     store.set_memory(
         key="agentbus.initialized",
-        value=f"Initialized AgentBus v{__version__} live multi-agent mediator.",
+        value=f"Initialized AgentBus v{__version__} always-on multi-agent mediator.",
         category="setup",
         author="setup",
         tags=["setup"],
@@ -423,7 +405,16 @@ def run_auto_setup(
             {"threadId": codex_tid, "codexBin": find_codex_binary() or "", "autoWake": True},
         )
 
+    service_info: dict[str, Any] | None = None
     daemon_info: dict[str, Any] | None = None
+    if install_service:
+        service_info = install_autostart_service(
+            resolved,
+            host=host,
+            port=port,
+            home_dir=home_dir,
+            start_now=False,
+        )
     if start_daemon:
         daemon_info = start_daemon_background(resolved, host=host, port=port, auth_token=auth_token)
         if open_browser:
@@ -449,6 +440,7 @@ def run_auto_setup(
         "mcpHttpUrl": mcp_http_url,
         "authToken": daemon_info.get("token") if daemon_info else None,
         "daemonPid": daemon_info.get("pid") if daemon_info else None,
+        "autostartService": service_info,
         "configuredClients": configured_clients,
         "configuredHooks": configured_hooks,
         "codexThreadBound": codex_tid or "",

@@ -16,7 +16,14 @@ from agent_bus import __version__
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter, serve_stdio
 from agent_bus.notify import discover_codex_thread, evaluate_hook, find_codex_binary, update_runtime
 from agent_bus.server import DEFAULT_PORT_START, create_http_server
-from agent_bus.setup_wizard import run_auto_setup, start_daemon_background
+from agent_bus.service import (
+    install_autostart_service,
+    service_status,
+    start_detached_daemon,
+    stop_daemon,
+    uninstall_autostart_service,
+)
+from agent_bus.setup_wizard import build_universal_connect_info, run_auto_setup, start_daemon_background
 from agent_bus.store import AgentBusStore
 
 AGENTS_MD_TEMPLATE = """# Multi-Agent Collaboration Rules (AgentBus)
@@ -125,6 +132,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     result = run_auto_setup(
         Path(args.repo),
         start_daemon=not args.no_daemon,
+        install_service=not args.no_service,
         host=args.host,
         port=args.port,
         auth_token=args.auth_token,
@@ -672,6 +680,41 @@ def _cmd_deliveries(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_service(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    act = args.service_action
+    if act == "install":
+        res = install_autostart_service(repo_dir, host=args.host, port=args.port, start_now=not args.no_start)
+    elif act == "uninstall":
+        res = uninstall_autostart_service(repo_dir, stop_now=args.stop_daemon)
+    elif act == "start":
+        res = start_detached_daemon(repo_dir, host=args.host, port=args.port)
+    elif act == "stop":
+        res = stop_daemon(repo_dir)
+    else:
+        res = service_status(repo_dir)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    info = build_universal_connect_info(Path(args.repo), port=args.port)
+    fmt = args.format
+    if fmt == "prompt":
+        print(info["universalPrompt"])
+    elif fmt == "mcp":
+        print(json.dumps(info["mcpServersJson"], indent=2))
+    elif fmt == "vscode":
+        print(json.dumps(info["vscodeMcpJson"], indent=2))
+    elif fmt == "codex":
+        print(info["codexToml"])
+    elif fmt == "http":
+        print(json.dumps(info["streamableHttp"], indent=2))
+    else:
+        print(json.dumps(info, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-bus", description="Live multi-agent mediator for shared tasks, path locks, inbox, memory & changelog.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -689,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--port", type=int, default=DEFAULT_PORT_START)
     p_setup.add_argument("--auth-token", default=None)
     p_setup.add_argument("--no-daemon", action="store_true", help="Configure repo and AI clients without starting background daemon")
+    p_setup.add_argument("--no-service", action="store_true", help="Do not install OS login autostart service")
     p_setup.add_argument("--open", action="store_true", help="Open Web Dashboard in browser after setup")
     p_setup.set_defaults(func=_cmd_setup)
 
@@ -884,6 +928,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_deliv.add_argument("--status", default="")
     p_deliv.add_argument("--limit", type=int, default=50)
     p_deliv.set_defaults(func=_cmd_deliveries)
+
+    p_svc = sub.add_parser("service", help="Manage always-on IDE-independent laptop service & login autostart")
+    p_svc.add_argument("service_action", choices=["install", "uninstall", "status", "start", "stop"])
+    p_svc.add_argument("--repo", default=".")
+    p_svc.add_argument("--host", default="127.0.0.1")
+    p_svc.add_argument("--port", type=int, default=DEFAULT_PORT_START)
+    p_svc.add_argument("--no-start", action="store_true", help="Install autostart without launching daemon immediately")
+    p_svc.add_argument("--stop-daemon", action="store_true", help="Also stop running daemon when uninstalling")
+    p_svc.set_defaults(func=_cmd_service)
+
+    p_cfg = sub.add_parser("config", help="Print universal MCP/HTTP/prompt connection snippets for any AI agent")
+    p_cfg.add_argument("--repo", default=".")
+    p_cfg.add_argument("--port", type=int, default=DEFAULT_PORT_START)
+    p_cfg.add_argument("--format", default="all", choices=["all", "mcp", "vscode", "codex", "http", "prompt"])
+    p_cfg.set_defaults(func=_cmd_config)
 
     return parser
 

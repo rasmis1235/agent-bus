@@ -223,6 +223,18 @@ def render_dashboard_html(session_token: str) -> str:
     <h2>Shared Memory & Changelog</h2>
     <div class="list" id="changelog-list"></div>
   </section>
+
+  <section class="card span-12">
+    <h2>Universal Connect (Any AI Agent / IDE / Laptop Service)</h2>
+    <div class="row" style="flex-wrap:wrap;gap:10px;">
+      <div>
+        <div class="muted">MCP Streamable HTTP: <span class="mono" id="u-mcp-url"></span> · Guide: <span class="mono" id="u-guide-url"></span></div>
+        <div class="muted" style="margin-top:4px;">Paste this into ANY AI agent (Cursor, Windsurf, Gemini, Claude, Codex, Copilot, CLI):</div>
+      </div>
+      <button class="mini secondary" onclick="copyUniversalPrompt()">Copy Universal AI Prompt</button>
+    </div>
+    <pre class="mono" id="u-prompt-box" style="margin:8px 0 0;white-space:pre-wrap;background:#0d1327;padding:8px;border-radius:6px;border:1px solid var(--border);"></pre>
+  </section>
 </main>
 
 <script>
@@ -253,6 +265,7 @@ async function refreshSnapshot() {{
     document.getElementById("repo-name").textContent = snap.repoName || snap.repo;
     document.getElementById("agent-count").textContent = `${{snap.agents.length}} agents`;
     document.getElementById("last-sync").textContent = `Updated ${{snap.generatedAt}}`;
+    updateConnectBox(snap.repo || snap.repoName);
 
     const agEl = document.getElementById("agents-list");
     agEl.innerHTML = snap.agents.length ? snap.agents.map(a => `
@@ -413,6 +426,20 @@ async function ackMsg(messageId, toAgent) {{
   const agentId = (toAgent && toAgent !== "all") ? toAgent : "human";
   await api("/api/tool/delivery_ack", {{ agentId, messageId }});
   refreshSnapshot();
+}}
+
+function copyUniversalPrompt() {{
+  const txt = document.getElementById("u-prompt-box").textContent || "";
+  if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {{}});
+  showToast("Copied Universal Prompt", "Paste into any AI agent to onboard automatically.");
+}}
+
+function updateConnectBox(repo) {{
+  const base = window.location.origin;
+  document.getElementById("u-mcp-url").textContent = base + "/mcp";
+  document.getElementById("u-guide-url").textContent = base + "/guide";
+  document.getElementById("u-prompt-box").textContent =
+    `Connect to AgentBus for "${{repo}}" via agent-bus MCP (or ${{base}}/guide) and call agent_onboard(client="<your-name>", workingOn="<task>") first to register and read live instructions.`;
 }}
 
 let soundOn = true;
