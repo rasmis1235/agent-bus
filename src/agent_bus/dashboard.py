@@ -138,6 +138,24 @@ def render_dashboard_html(session_token: str) -> str:
   button.mini {{ padding: 3px 7px; font-size: 11px; }}
   .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--cyan); }}
   .muted {{ color: var(--muted); font-size: 12px; }}
+  #toast-wrap {{
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 9999;
+    max-width: 360px;
+  }}
+  .toast {{
+    background: #162147;
+    border: 1px solid var(--cyan);
+    border-radius: 9px;
+    padding: 10px 13px;
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  }}
 </style>
 </head>
 <body>
@@ -146,12 +164,15 @@ def render_dashboard_html(session_token: str) -> str:
     <span>AgentBus</span>
     <span class="pill" id="repo-name">Loading...</span>
     <span class="pill" id="agent-count">0 agents</span>
+    <span class="pill" id="sse-pill">Connecting SSE...</span>
   </div>
   <div class="row">
     <span class="muted" id="last-sync">Syncing...</span>
+    <button class="secondary mini" id="sound-btn" onclick="toggleSound()">Sound: On</button>
     <button class="secondary mini" onclick="refreshSnapshot()">Refresh Now</button>
   </div>
 </header>
+<div id="toast-wrap"></div>
 
 <main>
   <section class="card span-4">
@@ -372,8 +393,66 @@ async function sendMsg() {{
   refreshSnapshot();
 }}
 
+let soundOn = true;
+
+function toggleSound() {{
+  soundOn = !soundOn;
+  document.getElementById("sound-btn").textContent = "Sound: " + (soundOn ? "On" : "Off");
+}}
+
+function playPing() {{
+  if (!soundOn || !window.AudioContext) return;
+  try {{
+    const ctx = new AudioContext();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(740, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1046, ctx.currentTime + 0.09);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.22);
+  }} catch (_e) {{}}
+}}
+
+function showToast(title, detail) {{
+  const wrap = document.getElementById("toast-wrap");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.innerHTML = `<div style="font-weight:700;color:var(--cyan);margin-bottom:3px;">${{esc(title)}}</div><div class="muted" style="color:var(--text);">${{esc(detail)}}</div>`;
+  wrap.prepend(el);
+  setTimeout(() => el.remove(), 7000);
+}}
+
+function startEventStream() {{
+  const url = "/api/events" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
+  const es = new EventSource(url);
+  es.addEventListener("ready", () => {{
+    document.getElementById("sse-pill").textContent = "Live Auto-Ping ●";
+  }});
+  ["task.done", "task.in_review", "task.blocked", "task.handoff_limit", "task.handoff_ready", "task.created", "task.delegated", "message.sent"].forEach(evName => {{
+    es.addEventListener(evName, (e) => {{
+      try {{
+        const data = JSON.parse(e.data);
+        const p = data.payload || {{}};
+        const detail = p.title || p.subject || p.body || ("from " + (data.fromAgent || "agent"));
+        showToast("AUTO-PING · " + evName, `${{data.taskId ? data.taskId + ": " : ""}}${{detail}}`);
+        if (evName !== "task.created") playPing();
+      }} catch (_err) {{}}
+      refreshSnapshot();
+    }});
+  }});
+  es.onerror = () => {{
+    document.getElementById("sse-pill").textContent = "SSE Reconnecting...";
+  }};
+}}
+
 refreshSnapshot();
-setInterval(refreshSnapshot, 2500);
+startEventStream();
+setInterval(refreshSnapshot, 5000);
 </script>
 </body>
 </html>

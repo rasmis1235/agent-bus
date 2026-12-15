@@ -6,6 +6,7 @@ import fnmatch
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -92,6 +93,7 @@ class AgentBusStore:
         self.db_path = self.bus_dir / "bus.db"
         self.sync_markdown = sync_markdown
         self._lock = threading.RLock()
+        self._event_cv = threading.Condition()
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=10.0,
@@ -123,6 +125,8 @@ class AgentBusStore:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK;")
                 raise
+        with self._event_cv:
+            self._event_cv.notify_all()
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -224,8 +228,52 @@ class AgentBusStore:
                     notes TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS task_watchers (
+                    task_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (task_id, agent_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_triggers (
+                    agent_id TEXT PRIMARY KEY,
+                    webhook_url TEXT NOT NULL DEFAULT '',
+                    cli_cmd TEXT NOT NULL DEFAULT '',
+                    events TEXT NOT NULL DEFAULT '["task.done","task.in_review","task.blocked","task.handoff_limit","message.sent"]',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bus_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    from_agent TEXT NOT NULL DEFAULT '',
+                    to_agent TEXT NOT NULL DEFAULT '',
+                    payload TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+
+    def _emit_event(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        event_type: str,
+        task_id: str = "",
+        from_agent: str = "",
+        to_agent: str = "",
+        payload: dict[str, Any] | None = None,
+        now: str | None = None,
+    ) -> int:
+        ts = now or _iso()
+        cur = conn.execute(
+            "INSERT INTO bus_events (event_type, task_id, from_agent, to_agent, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (event_type, task_id, from_agent, to_agent, json.dumps(payload or {}), ts),
+        )
+        return int(cur.lastrowid or 0)
 
     def _purge_expired_claims(self, conn: sqlite3.Connection) -> None:
         now_s = _iso()
@@ -442,13 +490,21 @@ class AgentBusStore:
         paths: list[str] | None = None,
         tags: list[str] | None = None,
         acceptance_criteria: str = "",
+        watchers: list[str] | None = None,
     ) -> dict[str, Any]:
         if not title.strip():
             raise ValueError("title is required")
         prio = priority if priority in VALID_PRIORITIES else "medium"
         task_id = f"T-{uuid.uuid4().hex[:8]}"
         now = _iso()
+        creator = created_by.strip() or "unknown"
+        assignee = assigned_to.strip() or "unassigned"
         normed_paths = [norm_path_pattern(p) for p in (paths or []) if p.strip()]
+        watcher_set = {creator}
+        for w in (watchers or []):
+            if w.strip():
+                watcher_set.add(w.strip())
+
         with self._write_tx() as conn:
             conn.execute(
                 """
@@ -460,8 +516,8 @@ class AgentBusStore:
                     title.strip(),
                     description.strip(),
                     prio,
-                    created_by.strip() or "unknown",
-                    assigned_to.strip() or "unassigned",
+                    creator,
+                    assignee,
                     json.dumps(normed_paths),
                     json.dumps(tags or []),
                     acceptance_criteria.strip(),
@@ -469,17 +525,22 @@ class AgentBusStore:
                     now,
                 ),
             )
+            for w in sorted(watcher_set):
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_watchers (task_id, agent_id, created_at) VALUES (?, ?, ?)",
+                    (task_id, w, now),
+                )
             conn.execute(
                 "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.create', ?, ?, ?, ?)",
-                (created_by.strip() or "unknown", f"Created task '{title.strip()}' -> {assigned_to}", json.dumps(normed_paths), task_id, now),
+                (creator, f"Created task '{title.strip()}' -> {assignee}", json.dumps(normed_paths), task_id, now),
             )
-            if assigned_to and assigned_to not in {"unassigned", "any", created_by}:
+            if assignee and assignee not in {"unassigned", "any", creator}:
                 conn.execute(
                     "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         f"M-{uuid.uuid4().hex[:8]}",
-                        created_by.strip() or "unknown",
-                        assigned_to.strip(),
+                        creator,
+                        assignee,
                         f"New task assigned: {title.strip()}",
                         description.strip() or f"Task {task_id} assigned to you.",
                         task_id,
@@ -487,6 +548,15 @@ class AgentBusStore:
                         now,
                     ),
                 )
+            self._emit_event(
+                conn,
+                event_type="task.created",
+                task_id=task_id,
+                from_agent=creator,
+                to_agent=assignee,
+                payload={"title": title.strip(), "priority": prio, "watchers": sorted(watcher_set)},
+                now=now,
+            )
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         self._sync_markdown_mirrors()
         return self._row_to_task(row)
@@ -532,6 +602,10 @@ class AgentBusStore:
                 (to_agent, new_status, now, task_id),
             )
             conn.execute(
+                "INSERT OR IGNORE INTO task_watchers (task_id, agent_id, created_at) VALUES (?, ?, ?)",
+                (task_id, from_agent, now),
+            )
+            conn.execute(
                 "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'high', ?)",
                 (
                     f"M-{uuid.uuid4().hex[:8]}",
@@ -542,6 +616,15 @@ class AgentBusStore:
                     task_id,
                     now,
                 ),
+            )
+            self._emit_event(
+                conn,
+                event_type="task.delegated",
+                task_id=task_id,
+                from_agent=from_agent,
+                to_agent=to_agent,
+                payload={"title": row["title"], "note": handoff_note},
+                now=now,
             )
             conn.execute(
                 "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.delegate', ?, ?, ?, ?)",
@@ -561,11 +644,13 @@ class AgentBusStore:
         files_changed: list[str] | None = None,
         blocker: str | None = None,
         release_claims: bool = False,
+        notify_watchers: bool = True,
     ) -> dict[str, Any]:
         if status is not None and status not in VALID_TASK_STATUSES:
             raise ValueError(f"Invalid status '{status}'. Expected one of {VALID_TASK_STATUSES}")
         now = _iso()
         normed_files = [norm_path_pattern(f) for f in (files_changed or []) if f.strip()]
+        auto_pinged: list[str] = []
         with self._write_tx() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if row is None:
@@ -600,9 +685,49 @@ class AgentBusStore:
                     now,
                 ),
             )
+            if notify_watchers and new_status in {"done", "in_review", "blocked", "handoff_ready", "cancelled"}:
+                w_rows = conn.execute("SELECT agent_id FROM task_watchers WHERE task_id = ?", (task_id,)).fetchall()
+                targets = {r["agent_id"] for r in w_rows}
+                if row["created_by"]:
+                    targets.add(row["created_by"])
+                targets.discard(agent_id)
+                targets.discard("unknown")
+                for target in sorted(targets):
+                    conn.execute(
+                        "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'high', ?)",
+                        (
+                            f"M-{uuid.uuid4().hex[:8]}",
+                            agent_id,
+                            target,
+                            f"[AUTO-PING] Task {task_id} -> {new_status}: {row['title']}",
+                            summary or f"Agent '{agent_id}' updated task {task_id} ('{row['title']}') to '{new_status}'.",
+                            task_id,
+                            now,
+                        ),
+                    )
+                    auto_pinged.append(target)
+
+                ev_type = f"task.{new_status}"
+                self._emit_event(
+                    conn,
+                    event_type=ev_type,
+                    task_id=task_id,
+                    from_agent=agent_id,
+                    to_agent=",".join(auto_pinged) if auto_pinged else "all",
+                    payload={
+                        "title": row["title"],
+                        "status": new_status,
+                        "summary": summary or "",
+                        "filesChanged": normed_files,
+                        "autoPingedAgents": auto_pinged,
+                    },
+                    now=now,
+                )
             updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         self._sync_markdown_mirrors()
-        return self._row_to_task(updated)
+        out = self._row_to_task(updated)
+        out["autoPingedAgents"] = auto_pinged
+        return out
 
     def list_tasks(self, *, status: str = "", assigned_to: str = "", limit: int = 100) -> list[dict[str, Any]]:
         query = "SELECT * FROM tasks WHERE 1=1"
@@ -754,6 +879,15 @@ class AgentBusStore:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (mid, from_agent.strip() or "unknown", to_agent.strip() or "all", subject.strip(), body.strip(), task_id.strip(), priority, now),
+            )
+            self._emit_event(
+                conn,
+                event_type="message.sent",
+                task_id=task_id.strip(),
+                from_agent=from_agent.strip() or "unknown",
+                to_agent=to_agent.strip() or "all",
+                payload={"messageId": mid, "subject": subject.strip(), "body": body.strip(), "priority": priority},
+                now=now,
             )
         return {
             "messageId": mid,
@@ -1155,6 +1289,20 @@ class AgentBusStore:
                 "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.handoff_limit', ?, ?, ?, ?)",
                 (from_agent, summary_line, json.dumps(cp["filesModified"]), task_id, now),
             )
+            self._emit_event(
+                conn,
+                event_type="task.handoff_limit",
+                task_id=task_id,
+                from_agent=from_agent,
+                to_agent=recipient,
+                payload={
+                    "title": trow["title"],
+                    "progressPct": cp["progressPct"],
+                    "limitReason": cp["limitReason"],
+                    "nextAction": cp["nextAction"],
+                },
+                now=now,
+            )
             updated_task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         self._sync_markdown_mirrors()
         return {
@@ -1220,6 +1368,127 @@ class AgentBusStore:
             "recentChangelog": self.recent_changelog(limit=15),
         }
 
+    # ── Auto-Ping Watchers, Triggers & Live Event Stream ─────────────────────
+
+    def watch_task(self, *, task_id: str, agent_id: str) -> dict[str, Any]:
+        now = _iso()
+        with self._write_tx() as conn:
+            trow = conn.execute("SELECT task_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if trow is None:
+                raise ValueError(f"Task not found: {task_id}")
+            conn.execute(
+                "INSERT OR IGNORE INTO task_watchers (task_id, agent_id, created_at) VALUES (?, ?, ?)",
+                (task_id, agent_id.strip(), now),
+            )
+            rows = conn.execute("SELECT agent_id FROM task_watchers WHERE task_id = ? ORDER BY agent_id", (task_id,)).fetchall()
+        return {"taskId": task_id, "watchers": [r["agent_id"] for r in rows]}
+
+    def register_trigger(
+        self,
+        *,
+        agent_id: str,
+        webhook_url: str = "",
+        cli_cmd: str = "",
+        events: list[str] | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        aid = agent_id.strip()
+        if not aid:
+            raise ValueError("agent_id is required")
+        if not webhook_url.strip() and not cli_cmd.strip():
+            raise ValueError("Provide either webhook_url or cli_cmd")
+        ev_list = list(events or ["task.done", "task.in_review", "task.blocked", "task.handoff_limit", "message.sent"])
+        now = _iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_triggers (agent_id, webhook_url, cli_cmd, events, enabled, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    webhook_url = excluded.webhook_url,
+                    cli_cmd = excluded.cli_cmd,
+                    events = excluded.events,
+                    enabled = excluded.enabled,
+                    created_at = excluded.created_at
+                """,
+                (aid, webhook_url.strip(), cli_cmd.strip(), json.dumps(ev_list), 1 if enabled else 0, now),
+            )
+        return {
+            "agentId": aid,
+            "webhookUrl": webhook_url.strip(),
+            "cliCmd": cli_cmd.strip(),
+            "events": ev_list,
+            "enabled": enabled,
+            "createdAt": now,
+        }
+
+    def list_triggers(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM agent_triggers ORDER BY created_at DESC").fetchall()
+        return [
+            {
+                "agentId": r["agent_id"],
+                "webhookUrl": r["webhook_url"],
+                "cliCmd": r["cli_cmd"],
+                "events": json.loads(r["events"]),
+                "enabled": bool(r["enabled"]),
+                "createdAt": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def get_events_since(self, *, since_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM bus_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (int(since_seq), max(1, limit)),
+            ).fetchall()
+        return [
+            {
+                "seq": int(r["seq"]),
+                "eventType": r["event_type"],
+                "taskId": r["task_id"],
+                "fromAgent": r["from_agent"],
+                "toAgent": r["to_agent"],
+                "payload": json.loads(r["payload"]),
+                "createdAt": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def latest_event_seq(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events").fetchone()
+        return int(row["max_seq"]) if row else 0
+
+    def await_events(
+        self,
+        *,
+        agent_id: str,
+        task_id: str = "",
+        timeout_seconds: float = 30.0,
+        target_statuses: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Block cleanly until an auto-ping/message arrives or watched task reaches target status."""
+        targets = set(target_statuses or ["done", "in_review", "handoff_ready", "blocked", "cancelled"])
+        deadline = time.monotonic() + max(0.2, min(300.0, float(timeout_seconds)))
+        while True:
+            inbox = self.read_inbox(agent_id=agent_id, unread_only=True, limit=30)
+            if task_id:
+                matching = [m for m in inbox if m.get("taskId") == task_id]
+                tasks = self.list_tasks(limit=200)
+                watched = next((t for t in tasks if t.get("taskId") == task_id), None)
+                if matching or (watched and watched.get("status") in targets):
+                    return {"woken": True, "event": "task_update_or_ping", "task": watched, "messages": matching or inbox}
+            elif inbox:
+                return {"woken": True, "event": "inbox_ping", "messages": inbox}
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return {"woken": False, "event": "timeout", "messages": []}
+            with self._event_cv:
+                self._event_cv.wait(timeout=min(0.4, rem))
+
     # ── Briefing & Snapshot ─────────────────────────────────────────────────
 
     def repo_briefing(self, *, agent_id: str = "") -> dict[str, Any]:
@@ -1258,6 +1527,10 @@ class AgentBusStore:
             self._purge_expired_claims(conn)
             claims = conn.execute("SELECT * FROM path_claims ORDER BY claimed_at DESC").fetchall()
             msgs = conn.execute("SELECT * FROM messages ORDER BY created_at DESC LIMIT ?", (message_limit,)).fetchall()
+            w_rows = conn.execute("SELECT task_id, agent_id FROM task_watchers ORDER BY task_id, agent_id").fetchall()
+        watchers_map: dict[str, list[str]] = {}
+        for wr in w_rows:
+            watchers_map.setdefault(wr["task_id"], []).append(wr["agent_id"])
         return {
             "repo": str(self.repo_dir),
             "repoName": self.repo_dir.name,
@@ -1289,6 +1562,9 @@ class AgentBusStore:
                 }
                 for m in msgs
             ],
+            "watchers": watchers_map,
+            "triggers": self.list_triggers(),
+            "events": self.get_events_since(since_seq=max(0, self.latest_event_seq() - 30), limit=30),
             "checkpoints": self.list_checkpoints(limit=30),
             "memory": self.search_memory(limit=100),
             "changelog": self.recent_changelog(limit=changelog_limit),

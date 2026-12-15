@@ -279,6 +279,35 @@ TOOLS: list[dict[str, Any]] = [
             "agentId": {"type": "string", "default": ""},
         },
     ),
+    _tool(
+        "task_watch",
+        "Subscribe an agentId to receive automatic completion/status pings whenever a task transitions to done, in_review, blocked, or handoff_ready.",
+        {"taskId": {"type": "string"}, "agentId": {"type": "string"}},
+        required=["taskId", "agentId"],
+    ),
+    _tool(
+        "agent_subscribe",
+        "Register an automatic wake webhook URL or CLI command for agentId so AgentBus pushes events/wakes this agent automatically when watched tasks finish or messages arrive.",
+        {
+            "agentId": {"type": "string"},
+            "webhookUrl": {"type": "string", "description": "Optional HTTP callback receiving POST JSON event"},
+            "cliCmd": {"type": "string", "description": "Optional shell command run when pinged (supports {prompt} placeholder)"},
+            "events": {"type": "array", "items": {"type": "string"}},
+            "enabled": {"type": "boolean", "default": True},
+        },
+        required=["agentId"],
+    ),
+    _tool(
+        "task_await",
+        "Wait cleanly until an auto-ping/inbox message arrives for agentId or a watched taskId finishes/changes status (useful after assigning a task to another agent).",
+        {
+            "agentId": {"type": "string"},
+            "taskId": {"type": "string"},
+            "timeoutSeconds": {"type": "number", "default": 30},
+            "targetStatuses": {"type": "array", "items": {"type": "string"}},
+        },
+        required=["agentId"],
+    ),
 ]
 
 
@@ -323,7 +352,8 @@ class HybridStoreRouter:
                     **({"Authorization": f"Bearer {token}"} if token else {}),
                 },
             )
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
+            timeout_s = max(10.0, float(args.get("timeoutSeconds") or 10.0) + 5.0) if tool_name == "task_await" else 10.0
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("ok"):
                     return data["result"]
@@ -370,6 +400,7 @@ class HybridStoreRouter:
                 paths=list(args.get("paths") or []),
                 tags=list(args.get("tags") or []),
                 acceptance_criteria=str(args.get("acceptanceCriteria") or ""),
+                watchers=list(args.get("watchers") or []),
             )
         if name == "task_claim":
             return s.claim_task(task_id=str(args["taskId"]), agent_id=str(args["agentId"]))
@@ -507,6 +538,23 @@ class HybridStoreRouter:
                     agent_id=str(args.get("agentId") or ""),
                 )
             }
+        if name == "task_watch":
+            return s.watch_task(task_id=str(args["taskId"]), agent_id=str(args["agentId"]))
+        if name == "agent_subscribe":
+            return s.register_trigger(
+                agent_id=str(args["agentId"]),
+                webhook_url=str(args.get("webhookUrl") or ""),
+                cli_cmd=str(args.get("cliCmd") or ""),
+                events=list(args["events"]) if "events" in args else None,
+                enabled=bool(args.get("enabled", True)),
+            )
+        if name == "task_await":
+            return s.await_events(
+                agent_id=str(args["agentId"]),
+                task_id=str(args.get("taskId") or ""),
+                timeout_seconds=float(args.get("timeoutSeconds") or 30.0),
+                target_statuses=list(args["targetStatuses"]) if "targetStatuses" in args else None,
+            )
         raise ValueError(f"Unknown tool: {name}")
 
 

@@ -37,6 +37,9 @@ Running `agent-bus setup --repo . --open` automatically:
   - Wrap external CLIs (`claude`, `codex`, `gemini`, `agy`) with `--fallback-agent` and `--fallback-cmd`; if the primary CLI hits rate/quota limits or exits non-zero, `agent-bus` automatically ships the checkpoint to the fallback agent and continues execution.
 - **22 MCP Tools + REST + Live Web UI (`http://127.0.0.1:47320/`)**:
   - Workspace path locks (`paths_claim`/`paths_check`/`paths_release`), cross-agent inbox (`message_send`/`message_inbox`/`message_ack`), shared memory (`memory_set`/`memory_search`), changelog (`changelog_append`/`changelog_recent`), and 1-call `repo_briefing`.
+- **Automatic Task-Finish Ping & Live Event Monitoring (`v0.3.0`)**:
+  - **Zero-effort auto-ping:** Finishing, reviewing, blocking, or handing off a task (`task_update`) **automatically pings** the task creator (`createdBy`) and all `task_watch` subscribers in their inbox, emits live **SSE (`/api/events`)** toast/sound alerts on the Web Dashboard, and **auto-wakes** registered agent webhooks or CLI commands (`agent_subscribe` / `agent-bus subscribe`).
+  - **Active Orchestrator Monitoring:** Assignees & orchestrators can block/wake immediately using `task_await`, `agent-bus wait`, or run a continuous live watcher (`agent-bus watch --repo . --agent antigravity-lead`).
 
 ---
 

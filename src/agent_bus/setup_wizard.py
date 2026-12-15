@@ -28,23 +28,24 @@ This repository uses **AgentBus** (`agent-bus`) as a live mediator across Antigr
 1. **Register & Read Live Briefing First**
    - Call `agent_register` (`agentId`, `client`, `accountLabel`, `branch`, `workingOn`).
    - Call `repo_briefing(agentId=...)` to inspect active agents, claimed files, open or `handoff_ready` tasks, unread inbox messages, checkpoints, shared memory, and changelog.
-2. **Claim or Divide Tasks (`task_claim` / `task_create` / `task_delegate`)**
+2. **Claim, Delegate & Monitor Tasks (`task_claim` / `task_create` / `task_delegate` / `task_await`)**
    - Pick up `handoff_ready` work with `task_resume(taskId, agentId)` so you continue from the exact checkpoint and file location.
    - Break large requests into sub-tasks (`task_create`, `task_delegate`) so other connected agents can work in parallel.
+   - **Auto-Monitor Delegated Work:** Whenever you assign a task to another agent, call `task_await(agentId=<your_id>, taskId=<task_id>, timeoutSeconds=120)` (or run `agent-bus wait --agent <your_id> --task-id <task_id>` in background, or register `agent_subscribe`) so you automatically wake up when it finishes!
 3. **Lock Files Before Editing (`paths_claim`)**
    - Claim paths/globs (`paths_claim(agentId, paths=["src/auth/**"])`) before writing code. Never overwrite paths locked by another active agent.
 4. **Checkpoint & Hand Off Cleanly If Hitting Limits (`task_checkpoint` / `task_handoff_on_limit`)**
    - Periodically save progress with `task_checkpoint`.
    - If you hit a usage limit, quota exhaustion, or context limit mid-task, call `task_handoff_on_limit(...)` immediately with `completedSteps`, `remainingSteps`, `currentFile`, `currentLocation`, `filesModified`, `nextAction`, and `limitReason` so another agent or account continues seamlessly without losing work.
-5. **Close Out Done Tasks**
-   - Call `memory_set` for key architectural decisions, and `task_update(taskId, agentId, status="done", releaseClaims=true)`.
+5. **Close Out Done Tasks (Triggers Auto-Ping)**
+   - Call `memory_set` for key architectural decisions, and `task_update(taskId, agentId, status="done", releaseClaims=true)` — AgentBus **automatically pings** the task creator and all subscribed watchers (`task_watch`), plus pushes live SSE alerts and registered webhooks/CLI wakes.
 """
 
 CURSOR_RULE = """---
 description: Coordinate with other AI agents on this repo via AgentBus MCP
 alwaysApply: true
 ---
-Before editing files or picking work, call `agent_register` and `repo_briefing` on the `agent-bus` MCP server. Claim tasks (`task_claim` or `task_resume`), claim file locks (`paths_claim`), save checkpoints (`task_checkpoint`), and call `task_handoff_on_limit` if hitting limits.
+Before editing files or picking work, call `agent_register` and `repo_briefing` on the `agent-bus` MCP server. When assigning tasks to another agent, call `task_await` or run `agent-bus wait` to monitor completion automatically. Claim file locks (`paths_claim`), save checkpoints (`task_checkpoint`), call `task_handoff_on_limit` if hitting limits, and finish with `task_update(status="done")` to auto-ping watchers.
 """
 
 

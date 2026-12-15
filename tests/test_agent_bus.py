@@ -10,6 +10,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -414,6 +416,138 @@ class TestAgentBus(unittest.TestCase):
             ])
             th.join(timeout=2)
             self.assertEqual(rc, 0)
+
+    def test_auto_ping_on_task_finish_watchers_and_await(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            store = AgentBusStore(repo)
+            try:
+                t = store.create_task(
+                    title="Build auth guard",
+                    created_by="antigravity-lead",
+                    assigned_to="chatgpt",
+                    watchers=["claude-reviewer"],
+                )
+                store.watch_task(task_id=t["taskId"], agent_id="cursor-observer")
+                store.claim_task(task_id=t["taskId"], agent_id="chatgpt")
+
+                done = store.update_task(
+                    task_id=t["taskId"],
+                    agent_id="chatgpt",
+                    status="done",
+                    summary="Auth guard complete and tested",
+                )
+                self.assertEqual(
+                    done["autoPingedAgents"],
+                    ["antigravity-lead", "claude-reviewer", "cursor-observer"],
+                )
+
+                for watcher in ("antigravity-lead", "claude-reviewer", "cursor-observer"):
+                    inbox = store.read_inbox(agent_id=watcher, unread_only=True)
+                    self.assertTrue(
+                        any("[AUTO-PING]" in m["subject"] and m["taskId"] == t["taskId"] for m in inbox),
+                        f"Missing auto-ping for {watcher}",
+                    )
+
+                # Test live blocking await_events from another thread
+                t2 = store.create_task(title="Second task", created_by="antigravity-lead", assigned_to="chatgpt")
+
+                def finish_second() -> None:
+                    time.sleep(0.2)
+                    s2 = AgentBusStore(repo)
+                    try:
+                        s2.update_task(task_id=t2["taskId"], agent_id="chatgpt", status="done", summary="Second done")
+                    finally:
+                        s2.close()
+
+                th = threading.Thread(target=finish_second, daemon=True)
+                th.start()
+                woken = store.await_events(agent_id="antigravity-lead", task_id=t2["taskId"], timeout_seconds=5.0)
+                th.join(timeout=2)
+                self.assertTrue(woken["woken"])
+                self.assertEqual(woken["task"]["status"], "done")
+            finally:
+                store.close()
+
+    def test_http_sse_events_and_auto_wake_webhook_and_cli_trigger(self) -> None:
+        received_hooks: list[dict[str, Any]] = []
+        hook_ev = threading.Event()
+
+        class HookHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                received_hooks.append(payload)
+                hook_ev.set()
+                self.send_response(HTTPStatus.OK)
+                self.end_headers()
+
+        hook_srv = ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
+        hook_port = hook_srv.server_address[1]
+        threading.Thread(target=hook_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                srv, token, store, manifest = create_http_server(repo, host="127.0.0.1", port=0, auth_token="sse-tok")
+                port = srv.server_address[1]
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                cli_marker = repo / "cli_wake_output.txt"
+                try:
+                    store.register_trigger(
+                        agent_id="antigravity-lead",
+                        webhook_url=f"http://127.0.0.1:{hook_port}/hook",
+                    )
+                    cli_cmd = (
+                        f'"{sys.executable}" -c "import sys, pathlib; '
+                        f'pathlib.Path(r\'{cli_marker}\').write_text(sys.stdin.read(), encoding=\'utf-8\')"'
+                    )
+                    store.register_trigger(agent_id="fclaude-watcher", cli_cmd=cli_cmd)
+
+                    t = store.create_task(
+                        title="Generate assets",
+                        created_by="antigravity-lead",
+                        assigned_to="chatgpt",
+                        watchers=["fclaude-watcher"],
+                    )
+                    store.update_task(
+                        task_id=t["taskId"],
+                        agent_id="chatgpt",
+                        status="done",
+                        summary="Assets generated",
+                    )
+
+                    self.assertTrue(hook_ev.wait(timeout=5.0), "Webhook trigger did not fire")
+                    self.assertEqual(received_hooks[0]["event"]["eventType"], "task.done")
+                    self.assertEqual(received_hooks[0]["event"]["taskId"], t["taskId"])
+
+                    # Poll briefly for CLI trigger file write
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not cli_marker.is_file():
+                        time.sleep(0.1)
+                    self.assertTrue(cli_marker.is_file(), "CLI auto-wake trigger did not run")
+                    self.assertIn("AgentBus AUTO-PING for fclaude-watcher", cli_marker.read_text(encoding="utf-8"))
+
+                    # Verify /api/events/poll endpoint
+                    poll_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/events/poll?since=0",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    with urllib.request.urlopen(poll_req, timeout=3) as resp:
+                        polled = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(any(ev["eventType"] == "task.done" for ev in polled["events"]))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+                    if manifest.exists():
+                        manifest.unlink()
+        finally:
+            hook_srv.shutdown()
+            hook_srv.server_close()
 
 
 if __name__ == "__main__":

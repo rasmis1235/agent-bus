@@ -549,6 +549,59 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         time.sleep(interval)
 
 
+def _cmd_subscribe(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    router = HybridStoreRouter(repo_dir)
+    try:
+        res = router.dispatch(
+            "agent_subscribe",
+            {
+                "agentId": args.agent,
+                "webhookUrl": args.webhook or "",
+                "cliCmd": args.cmd or "",
+                "events": args.events if args.events else None,
+                "enabled": not args.disable,
+            },
+        )
+        print(json.dumps(res, indent=2))
+    finally:
+        if router._store is not None:
+            router._store.close()
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    """Continuously monitor live auto-pings and messages for an agent, printing/triggering on every arrival."""
+    repo_dir = Path(args.repo).resolve()
+    last_seq = 0
+    store_init = AgentBusStore(repo_dir)
+    try:
+        last_seq = store_init.latest_event_seq()
+    finally:
+        store_init.close()
+    print(f"AgentBus watcher active for '{args.agent}' on {repo_dir} (from seq={last_seq}). Press Ctrl+C to stop.")
+    sys.stdout.flush()
+
+    try:
+        while True:
+            store = AgentBusStore(repo_dir)
+            try:
+                events = store.get_events_since(since_seq=last_seq, limit=50)
+                for ev in events:
+                    last_seq = max(last_seq, int(ev["seq"]))
+                    to_raw = str(ev.get("toAgent") or "")
+                    targets = {t.strip() for t in to_raw.split(",") if t.strip()}
+                    if ev.get("fromAgent") != args.agent and (args.all or args.agent in targets or "all" in targets):
+                        print(json.dumps({"autoPing": ev}), flush=True)
+                        if args.on_event_cmd:
+                            _run_cli_subprocess(args.on_event_cmd, repo_dir, json.dumps(ev))
+            finally:
+                store.close()
+            time.sleep(max(0.2, float(args.interval)))
+    except KeyboardInterrupt:
+        return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-bus", description="Live multi-agent mediator for shared tasks, path locks, inbox, memory & changelog.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -721,6 +774,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--timeout", type=float, default=600.0)
     p_wait.add_argument("--interval", type=float, default=1.0)
     p_wait.set_defaults(func=_cmd_wait)
+
+    p_sub = sub.add_parser("subscribe", help="Register automatic webhook or CLI auto-wake trigger for an agentId")
+    p_sub.add_argument("--repo", default=".")
+    p_sub.add_argument("--agent", required=True)
+    p_sub.add_argument("--webhook", default="")
+    p_sub.add_argument("--cmd", default="", help="CLI command auto-run when pinged (supports {prompt})")
+    p_sub.add_argument("--events", nargs="*", default=[])
+    p_sub.add_argument("--disable", action="store_true")
+    p_sub.set_defaults(func=_cmd_subscribe)
+
+    p_watch = sub.add_parser("watch", help="Continuously stream incoming auto-pings and messages for an agent")
+    p_watch.add_argument("--repo", default=".")
+    p_watch.add_argument("--agent", required=True)
+    p_watch.add_argument("--all", action="store_true", help="Print events targeting any agent on this repo")
+    p_watch.add_argument("--on-event-cmd", default="", help="Optional shell command invoked on each incoming ping")
+    p_watch.add_argument("--interval", type=float, default=0.5)
+    p_watch.set_defaults(func=_cmd_watch)
 
     return parser
 
