@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bus import __version__
+from agent_bus.notify import discover_codex_thread, find_codex_binary, update_runtime
 from agent_bus.store import AgentBusStore
 
 AGENTS_RULES = """# Multi-Agent Collaboration Rules (AgentBus)
@@ -63,13 +64,144 @@ def resolve_mcp_command() -> tuple[str, list[str]]:
 
 def ensure_gitignore(repo_dir: Path) -> None:
     gi = repo_dir / ".gitignore"
-    entries = [".agentbus/bus.db*", ".agentbus/daemon.json"]
+    entries = [
+        ".agentbus/bus.db*",
+        ".agentbus/daemon.json",
+        ".agentbus/runtime.json",
+        ".agentbus/hook_seen.json",
+    ]
     existing = gi.read_text(encoding="utf-8") if gi.is_file() else ""
     lines = set(existing.splitlines())
     missing = [e for e in entries if e not in lines]
     if missing:
         prefix = "" if (not existing or existing.endswith("\n")) else "\n"
         gi.write_text(existing + prefix + "\n".join(missing) + "\n", encoding="utf-8")
+
+
+def _format_hook_cmd(repo_dir: Path, client: str, event: str) -> str:
+    cmd, base_args = resolve_mcp_command()
+    prefix_parts = [cmd if " " not in cmd else f'"{cmd}"', *base_args]
+    exe_str = " ".join(prefix_parts)
+    return f'{exe_str} hook --client {client} --event {event} --repo "{repo_dir}"'
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _merge_hook_group_list(groups: Any, command: str, *, matcher: str | None = None) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    if isinstance(groups, list):
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            hooks = g.get("hooks")
+            if isinstance(hooks, list) and any(
+                isinstance(h, dict) and "agent-bus" in str(h.get("command") or "") and " hook " in str(h.get("command") or "")
+                for h in hooks
+            ):
+                continue
+            kept.append(g)
+    entry: dict[str, Any] = {"hooks": [{"type": "command", "command": command, "timeout": 10}]}
+    if matcher is not None:
+        entry["matcher"] = matcher
+    kept.append(entry)
+    return kept
+
+
+def _merge_antigravity_hooks(hooks_path: Path, repo_dir: Path) -> bool:
+    if hooks_path.is_file():
+        backup = hooks_path.with_suffix(".json.bak")
+        if not backup.exists():
+            backup.write_text(hooks_path.read_text(encoding="utf-8"), encoding="utf-8")
+    data = _read_json_dict(hooks_path)
+    data["agent-bus-auto-ping"] = {
+        "SessionStart": [{"type": "command", "command": _format_hook_cmd(repo_dir, "antigravity", "SessionStart"), "timeout": 10}],
+        "PreInvocation": [{"type": "command", "command": _format_hook_cmd(repo_dir, "antigravity", "PreInvocation"), "timeout": 10}],
+        "Stop": [{"type": "command", "command": _format_hook_cmd(repo_dir, "antigravity", "Stop"), "timeout": 10}],
+    }
+    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    hooks_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def _merge_codex_or_claude_hooks(
+    cfg_path: Path,
+    repo_dir: Path,
+    *,
+    client: str,
+    create_parent_backup: bool = True,
+) -> bool:
+    if cfg_path.is_file():
+        if create_parent_backup:
+            backup = cfg_path.with_suffix(".json.bak")
+            if not backup.exists():
+                backup.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+        raw_text = cfg_path.read_text(encoding="utf-8-sig")
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(data, dict):
+            return False
+    else:
+        data = {}
+
+    hooks_obj = data.setdefault("hooks", {})
+    if not isinstance(hooks_obj, dict):
+        return False
+
+    for ev, matcher in (
+        ("SessionStart", None),
+        ("UserPromptSubmit", None),
+        ("PostToolUse", "*"),
+        ("Stop", None),
+    ):
+        hooks_obj[ev] = _merge_hook_group_list(
+            hooks_obj.get(ev),
+            _format_hook_cmd(repo_dir, client, ev),
+            matcher=matcher,
+        )
+
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def configure_client_hooks(repo_dir: Path, *, home_dir: Path | None = None) -> list[str]:
+    """Install lifecycle auto-ping hooks for Antigravity, Codex, and Claude Code."""
+    home = (home_dir or Path.home()).resolve()
+    configured: list[str] = []
+
+    # Project-local hooks inside repo_dir
+    if _merge_antigravity_hooks(repo_dir / ".agents" / "hooks.json", repo_dir):
+        configured.append(f"antigravity:repo ({repo_dir / '.agents' / 'hooks.json'})")
+    if _merge_codex_or_claude_hooks(repo_dir / ".codex" / "hooks.json", repo_dir, client="codex"):
+        configured.append(f"codex:repo ({repo_dir / '.codex' / 'hooks.json'})")
+    if _merge_codex_or_claude_hooks(repo_dir / ".claude" / "settings.json", repo_dir, client="claude"):
+        configured.append(f"claude:repo ({repo_dir / '.claude' / 'settings.json'})")
+
+    # Global client hooks (preserves existing user settings/plugins while forwarding active repo)
+    if (home / ".gemini").is_dir():
+        agy_global = home / ".gemini" / "config" / "hooks.json"
+        if _merge_antigravity_hooks(agy_global, repo_dir):
+            configured.append(f"antigravity:global ({agy_global})")
+    if (home / ".codex").is_dir():
+        codex_global = home / ".codex" / "hooks.json"
+        if _merge_codex_or_claude_hooks(codex_global, repo_dir, client="codex"):
+            configured.append(f"codex:global ({codex_global})")
+    if (home / ".claude").is_dir() or (home / ".claude.json").is_file():
+        claude_global = home / ".claude" / "settings.json"
+        if _merge_codex_or_claude_hooks(claude_global, repo_dir, client="claude"):
+            configured.append(f"claude:global ({claude_global})")
+
+    return configured
 
 
 def _append_section_if_missing(path: Path, marker: str, content: str) -> None:
@@ -280,6 +412,16 @@ def run_auto_setup(
     cursor_rule_path.write_text(CURSOR_RULE, encoding="utf-8")
 
     configured_clients = configure_local_clients(resolved, home_dir=home_dir)
+    configured_hooks = configure_client_hooks(resolved, home_dir=home_dir)
+
+    home = (home_dir or Path.home()).resolve()
+    codex_tid = discover_codex_thread(resolved, codex_home=home / ".codex")
+    if codex_tid:
+        update_runtime(
+            resolved,
+            "codex",
+            {"threadId": codex_tid, "codexBin": find_codex_binary() or "", "autoWake": True},
+        )
 
     daemon_info: dict[str, Any] | None = None
     if start_daemon:
@@ -308,10 +450,15 @@ def run_auto_setup(
         "authToken": daemon_info.get("token") if daemon_info else None,
         "daemonPid": daemon_info.get("pid") if daemon_info else None,
         "configuredClients": configured_clients,
+        "configuredHooks": configured_hooks,
+        "codexThreadBound": codex_tid or "",
         "filesCreated": [
             str(resolved / "AGENTS.md"),
             str(resolved / "CLAUDE.md"),
             str(cursor_rule_path),
             str(resolved / ".mcp.json"),
+            str(resolved / ".agents" / "hooks.json"),
+            str(resolved / ".codex" / "hooks.json"),
+            str(resolved / ".claude" / "settings.json"),
         ],
     }

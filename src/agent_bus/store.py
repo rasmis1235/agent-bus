@@ -26,11 +26,17 @@ def _iso(dt: datetime | None = None) -> str:
     return (dt or _utc_now()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_precise(dt: datetime | None = None) -> str:
+    return (dt or _utc_now()).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def _parse_iso(val: str) -> datetime | None:
-    try:
-        return datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(val, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
 
 
 def norm_path_pattern(raw: str) -> str:
@@ -101,8 +107,10 @@ class AgentBusStore:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
+        mode_row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+        if not mode_row or str(mode_row[0]).lower() != "wal":
+            self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         try:
             self._init_schema()
@@ -254,6 +262,24 @@ class AgentBusStore:
                     payload TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS message_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    message_id TEXT NOT NULL,
+                    target_agent TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT 'bus',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    next_attempt_at TEXT NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_response TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    delivered_at TEXT NOT NULL DEFAULT '',
+                    acked_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (message_id, target_agent)
+                );
                 """
             )
 
@@ -274,6 +300,79 @@ class AgentBusStore:
             (event_type, task_id, from_agent, to_agent, json.dumps(payload or {}), ts),
         )
         return int(cur.lastrowid or 0)
+
+    def _enqueue_deliveries(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        message_id: str,
+        from_agent: str,
+        to_agent: str,
+        now: str,
+        max_attempts: int = 5,
+    ) -> list[str]:
+        """Resolve concrete delivery recipients and create pending delivery rows."""
+        raw_target = to_agent.strip() or "all"
+        if raw_target in {"all", "*", "any"}:
+            agent_rows = conn.execute("SELECT agent_id FROM agents").fetchall()
+            trig_rows = conn.execute("SELECT agent_id FROM agent_triggers WHERE enabled = 1").fetchall()
+            candidates = sorted(
+                {
+                    r["agent_id"]
+                    for r in [*agent_rows, *trig_rows]
+                    if r["agent_id"] and r["agent_id"] != from_agent
+                }
+            )
+            recipients = candidates or ["all"]
+        else:
+            recipients = [t.strip() for t in raw_target.split(",") if t.strip() and t.strip() != from_agent]
+
+        due_ts = _iso_precise()
+        enqueued: list[str] = []
+        for target in recipients:
+            did = f"D-{uuid.uuid4().hex[:8]}"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO message_deliveries
+                    (delivery_id, message_id, target_agent, channel, status, attempt_count, max_attempts, next_attempt_at, last_error, last_response, created_at, delivered_at, acked_at, updated_at)
+                VALUES (?, ?, ?, 'bus', 'pending', 0, ?, ?, '', '', ?, '', '', ?)
+                """,
+                (did, message_id, target, max(1, max_attempts), due_ts, now, now),
+            )
+            enqueued.append(target)
+        return enqueued
+
+    def _insert_message(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        from_agent: str,
+        to_agent: str,
+        subject: str,
+        body: str,
+        task_id: str = "",
+        priority: str = "normal",
+        now: str | None = None,
+        max_attempts: int = 5,
+    ) -> tuple[str, list[str]]:
+        """Insert a message row and enqueue automatic delivery tracking for each recipient."""
+        mid = f"M-{uuid.uuid4().hex[:8]}"
+        ts = now or _iso()
+        sender = from_agent.strip() or "unknown"
+        recipient = to_agent.strip() or "all"
+        conn.execute(
+            "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (mid, sender, recipient, subject.strip(), body.strip(), task_id.strip(), priority, ts),
+        )
+        enqueued = self._enqueue_deliveries(
+            conn,
+            message_id=mid,
+            from_agent=sender,
+            to_agent=recipient,
+            now=ts,
+            max_attempts=max_attempts,
+        )
+        return mid, enqueued
 
     def _purge_expired_claims(self, conn: sqlite3.Connection) -> None:
         now_s = _iso()
@@ -535,18 +634,15 @@ class AgentBusStore:
                 (creator, f"Created task '{title.strip()}' -> {assignee}", json.dumps(normed_paths), task_id, now),
             )
             if assignee and assignee not in {"unassigned", "any", creator}:
-                conn.execute(
-                    "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        f"M-{uuid.uuid4().hex[:8]}",
-                        creator,
-                        assignee,
-                        f"New task assigned: {title.strip()}",
-                        description.strip() or f"Task {task_id} assigned to you.",
-                        task_id,
-                        "high" if prio in {"high", "urgent"} else "normal",
-                        now,
-                    ),
+                self._insert_message(
+                    conn,
+                    from_agent=creator,
+                    to_agent=assignee,
+                    subject=f"New task assigned: {title.strip()}",
+                    body=description.strip() or f"Task {task_id} assigned to you.",
+                    task_id=task_id,
+                    priority="high" if prio in {"high", "urgent"} else "normal",
+                    now=now,
                 )
             self._emit_event(
                 conn,
@@ -605,17 +701,15 @@ class AgentBusStore:
                 "INSERT OR IGNORE INTO task_watchers (task_id, agent_id, created_at) VALUES (?, ?, ?)",
                 (task_id, from_agent, now),
             )
-            conn.execute(
-                "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'high', ?)",
-                (
-                    f"M-{uuid.uuid4().hex[:8]}",
-                    from_agent,
-                    to_agent,
-                    f"Task handoff ({task_id}): {row['title']}",
-                    handoff_note or f"{from_agent} handed off task {task_id} to you.",
-                    task_id,
-                    now,
-                ),
+            self._insert_message(
+                conn,
+                from_agent=from_agent,
+                to_agent=to_agent,
+                subject=f"Task handoff ({task_id}): {row['title']}",
+                body=handoff_note or f"{from_agent} handed off task {task_id} to you.",
+                task_id=task_id,
+                priority="high",
+                now=now,
             )
             self._emit_event(
                 conn,
@@ -693,17 +787,15 @@ class AgentBusStore:
                 targets.discard(agent_id)
                 targets.discard("unknown")
                 for target in sorted(targets):
-                    conn.execute(
-                        "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'high', ?)",
-                        (
-                            f"M-{uuid.uuid4().hex[:8]}",
-                            agent_id,
-                            target,
-                            f"[AUTO-PING] Task {task_id} -> {new_status}: {row['title']}",
-                            summary or f"Agent '{agent_id}' updated task {task_id} ('{row['title']}') to '{new_status}'.",
-                            task_id,
-                            now,
-                        ),
+                    self._insert_message(
+                        conn,
+                        from_agent=agent_id,
+                        to_agent=target,
+                        subject=f"[AUTO-PING] Task {task_id} -> {new_status}: {row['title']}",
+                        body=summary or f"Agent '{agent_id}' updated task {task_id} ('{row['title']}') to '{new_status}'.",
+                        task_id=task_id,
+                        priority="high",
+                        now=now,
                     )
                     auto_pinged.append(target)
 
@@ -870,33 +962,44 @@ class AgentBusStore:
     ) -> dict[str, Any]:
         if not body.strip():
             raise ValueError("body is required")
-        mid = f"M-{uuid.uuid4().hex[:8]}"
         now = _iso()
+        sender = from_agent.strip() or "unknown"
+        recipient = to_agent.strip() or "all"
         with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (mid, from_agent.strip() or "unknown", to_agent.strip() or "all", subject.strip(), body.strip(), task_id.strip(), priority, now),
+            mid, delivery_targets = self._insert_message(
+                conn,
+                from_agent=sender,
+                to_agent=recipient,
+                subject=subject,
+                body=body,
+                task_id=task_id,
+                priority=priority,
+                now=now,
             )
             self._emit_event(
                 conn,
                 event_type="message.sent",
                 task_id=task_id.strip(),
-                from_agent=from_agent.strip() or "unknown",
-                to_agent=to_agent.strip() or "all",
-                payload={"messageId": mid, "subject": subject.strip(), "body": body.strip(), "priority": priority},
+                from_agent=sender,
+                to_agent=recipient,
+                payload={
+                    "messageId": mid,
+                    "subject": subject.strip(),
+                    "body": body.strip(),
+                    "priority": priority,
+                    "deliveryTargets": delivery_targets,
+                },
                 now=now,
             )
         return {
             "messageId": mid,
-            "fromAgent": from_agent.strip() or "unknown",
-            "toAgent": to_agent.strip() or "all",
+            "fromAgent": sender,
+            "toAgent": recipient,
             "subject": subject.strip(),
             "body": body.strip(),
             "taskId": task_id.strip(),
             "priority": priority,
+            "deliveryTargets": delivery_targets,
             "createdAt": now,
         }
 
@@ -938,16 +1041,296 @@ class AgentBusStore:
     def ack_messages(self, *, agent_id: str, message_ids: list[str]) -> dict[str, Any]:
         now = _iso()
         count = 0
+        acked_ids: list[str] = []
         with self._write_tx() as conn:
             for mid in message_ids:
-                if not mid.strip():
+                cleaned = mid.strip()
+                if not cleaned:
                     continue
                 conn.execute(
                     "INSERT OR IGNORE INTO message_acks (message_id, agent_id, acked_at) VALUES (?, ?, ?)",
-                    (mid.strip(), agent_id, now),
+                    (cleaned, agent_id, now),
                 )
+                conn.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET status = 'acked', acked_at = ?, updated_at = ?
+                    WHERE message_id = ? AND (target_agent = ? OR target_agent = 'all')
+                    """,
+                    (now, now, cleaned, agent_id),
+                )
+                self._emit_event(
+                    conn,
+                    event_type="delivery.acked",
+                    from_agent=agent_id,
+                    to_agent="all",
+                    payload={"messageId": cleaned, "agentId": agent_id, "ackedAt": now},
+                    now=now,
+                )
+                acked_ids.append(cleaned)
                 count += 1
-        return {"agentId": agent_id, "ackedCount": count}
+        return {"agentId": agent_id, "ackedCount": count, "ackedMessageIds": acked_ids}
+
+    def ack_delivery(
+        self,
+        *,
+        agent_id: str,
+        delivery_id: str = "",
+        message_id: str = "",
+    ) -> dict[str, Any]:
+        """Acknowledge receipt of a delivery or message, stopping pending retries."""
+        did = delivery_id.strip()
+        mid = message_id.strip()
+        if not did and not mid:
+            raise ValueError("Provide either deliveryId or messageId")
+        now = _iso()
+        with self._write_tx() as conn:
+            if did:
+                row = conn.execute("SELECT * FROM message_deliveries WHERE delivery_id = ?", (did,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Delivery not found: {did}")
+                mid = str(row["message_id"])
+            conn.execute(
+                "INSERT OR IGNORE INTO message_acks (message_id, agent_id, acked_at) VALUES (?, ?, ?)",
+                (mid, agent_id, now),
+            )
+            if did:
+                conn.execute(
+                    "UPDATE message_deliveries SET status = 'acked', acked_at = ?, updated_at = ? WHERE delivery_id = ?",
+                    (now, now, did),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET status = 'acked', acked_at = ?, updated_at = ?
+                    WHERE message_id = ? AND (target_agent = ? OR target_agent = 'all')
+                    """,
+                    (now, now, mid, agent_id),
+                )
+            self._emit_event(
+                conn,
+                event_type="delivery.acked",
+                from_agent=agent_id,
+                to_agent="all",
+                payload={"deliveryId": did, "messageId": mid, "agentId": agent_id, "ackedAt": now},
+                now=now,
+            )
+        return {"ok": True, "agentId": agent_id, "deliveryId": did, "messageId": mid, "status": "acked", "ackedAt": now}
+
+    @staticmethod
+    def _row_to_delivery(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "deliveryId": row["delivery_id"],
+            "messageId": row["message_id"],
+            "targetAgent": row["target_agent"],
+            "channel": row["channel"],
+            "status": row["status"],
+            "attemptCount": int(row["attempt_count"]),
+            "maxAttempts": int(row["max_attempts"]),
+            "nextAttemptAt": row["next_attempt_at"],
+            "lastError": row["last_error"],
+            "lastResponse": row["last_response"],
+            "createdAt": row["created_at"],
+            "deliveredAt": row["delivered_at"],
+            "ackedAt": row["acked_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def claim_due_deliveries(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Atomically claim pending/retrying deliveries whose backoff window has elapsed."""
+        now_precise = _iso_precise()
+        now_iso = _iso()
+        claimed: list[dict[str, Any]] = []
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.*, m.from_agent, m.to_agent, m.subject, m.body, m.task_id, m.priority
+                FROM message_deliveries d
+                JOIN messages m ON d.message_id = m.message_id
+                WHERE d.status IN ('pending', 'retrying')
+                  AND d.next_attempt_at <= ?
+                ORDER BY d.next_attempt_at ASC, d.created_at ASC
+                LIMIT ?
+                """,
+                (now_precise, max(1, limit)),
+            ).fetchall()
+            for r in rows:
+                new_attempt = int(r["attempt_count"]) + 1
+                conn.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET status = 'delivering', attempt_count = ?, updated_at = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (new_attempt, now_iso, r["delivery_id"]),
+                )
+                item = self._row_to_delivery(r)
+                item["status"] = "delivering"
+                item["attemptCount"] = new_attempt
+                item["fromAgent"] = r["from_agent"]
+                item["toAgent"] = r["to_agent"]
+                item["subject"] = r["subject"]
+                item["body"] = r["body"]
+                item["taskId"] = r["task_id"]
+                item["priority"] = r["priority"]
+                claimed.append(item)
+        return claimed
+
+    def record_delivery_attempt(
+        self,
+        delivery_id: str,
+        *,
+        success: bool,
+        channel: str = "",
+        response: str = "",
+        error: str = "",
+        retry_delay_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Record the outcome of a delivery attempt, scheduling exponential retry on failure."""
+        now_dt = _utc_now()
+        now_iso = _iso(now_dt)
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT d.*, m.from_agent, m.subject, m.body, m.task_id, m.priority
+                FROM message_deliveries d
+                JOIN messages m ON d.message_id = m.message_id
+                WHERE d.delivery_id = ?
+                """,
+                (delivery_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Delivery not found: {delivery_id}")
+            if row["status"] == "acked":
+                return self._row_to_delivery(row)
+
+            attempts = int(row["attempt_count"])
+            max_attempts = int(row["max_attempts"])
+            chan = channel.strip() or row["channel"] or "bus"
+
+            if success:
+                conn.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET status = 'delivered', channel = ?, last_error = '', last_response = ?, delivered_at = ?, updated_at = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (chan, response[:500], now_iso, now_iso, delivery_id),
+                )
+                payload = {
+                    "deliveryId": delivery_id,
+                    "messageId": row["message_id"],
+                    "targetAgent": row["target_agent"],
+                    "fromAgent": row["from_agent"],
+                    "channel": chan,
+                    "attempt": attempts,
+                    "subject": row["subject"],
+                    "snippet": str(row["body"])[:180],
+                    "priority": row["priority"],
+                    "response": response[:240],
+                }
+                self._emit_event(
+                    conn,
+                    event_type="delivery.delivered",
+                    task_id=row["task_id"],
+                    from_agent=row["from_agent"],
+                    to_agent=row["target_agent"],
+                    payload=payload,
+                    now=now_iso,
+                )
+                self._emit_event(
+                    conn,
+                    event_type="ping.visible",
+                    task_id=row["task_id"],
+                    from_agent=row["from_agent"],
+                    to_agent=row["target_agent"],
+                    payload={
+                        **payload,
+                        "title": f"[PING -> {row['target_agent']}] {row['subject'] or 'New message from ' + row['from_agent']}",
+                    },
+                    now=now_iso,
+                )
+            else:
+                if attempts < max_attempts:
+                    delay_s = float(retry_delay_seconds) if retry_delay_seconds is not None else min(60.0, float(2 ** max(0, attempts - 1)))
+                    next_dt = now_dt + timedelta(seconds=max(0.05, delay_s))
+                    next_at = _iso_precise(next_dt)
+                    conn.execute(
+                        """
+                        UPDATE message_deliveries
+                        SET status = 'retrying', channel = ?, last_error = ?, next_attempt_at = ?, updated_at = ?
+                        WHERE delivery_id = ?
+                        """,
+                        (chan, error[:500], next_at, now_iso, delivery_id),
+                    )
+                    self._emit_event(
+                        conn,
+                        event_type="delivery.retry_scheduled",
+                        task_id=row["task_id"],
+                        from_agent=row["from_agent"],
+                        to_agent=row["target_agent"],
+                        payload={
+                            "deliveryId": delivery_id,
+                            "messageId": row["message_id"],
+                            "attempt": attempts,
+                            "maxAttempts": max_attempts,
+                            "nextAttemptAt": next_at,
+                            "error": error[:240],
+                        },
+                        now=now_iso,
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE message_deliveries
+                        SET status = 'failed', channel = ?, last_error = ?, updated_at = ?
+                        WHERE delivery_id = ?
+                        """,
+                        (chan, error[:500], now_iso, delivery_id),
+                    )
+                    self._emit_event(
+                        conn,
+                        event_type="delivery.failed",
+                        task_id=row["task_id"],
+                        from_agent=row["from_agent"],
+                        to_agent=row["target_agent"],
+                        payload={
+                            "deliveryId": delivery_id,
+                            "messageId": row["message_id"],
+                            "attempt": attempts,
+                            "maxAttempts": max_attempts,
+                            "error": error[:240],
+                        },
+                        now=now_iso,
+                    )
+            updated = conn.execute("SELECT * FROM message_deliveries WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        return self._row_to_delivery(updated)
+
+    def list_deliveries(
+        self,
+        *,
+        target_agent: str = "",
+        status: str = "",
+        message_id: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM message_deliveries WHERE 1=1"
+        args: list[Any] = []
+        if target_agent:
+            sql += " AND (target_agent = ? OR target_agent = 'all')"
+            args.append(target_agent)
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        if message_id:
+            sql += " AND message_id = ?"
+            args.append(message_id)
+        sql += " ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        args.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [self._row_to_delivery(r) for r in rows]
 
     # ── Memory & Changelog ──────────────────────────────────────────────────
 
@@ -1273,17 +1656,15 @@ class AgentBusStore:
                 f"Remaining steps: {json.dumps(cp['remainingSteps'])}\n"
                 f"Call task_resume(taskId='{task_id}', agentId='<your_id>') to pick up exactly where they stopped."
             )
-            conn.execute(
-                "INSERT INTO messages (message_id, from_agent, to_agent, subject, body, task_id, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, 'urgent', ?)",
-                (
-                    f"M-{uuid.uuid4().hex[:8]}",
-                    from_agent,
-                    recipient,
-                    f"LIMIT HANDOFF ({cp['progressPct']}%): {trow['title']}",
-                    msg_body,
-                    task_id,
-                    now,
-                ),
+            self._insert_message(
+                conn,
+                from_agent=from_agent,
+                to_agent=recipient,
+                subject=f"LIMIT HANDOFF ({cp['progressPct']}%): {trow['title']}",
+                body=msg_body,
+                task_id=task_id,
+                priority="urgent",
+                now=now,
             )
             conn.execute(
                 "INSERT INTO changelog (agent_id, action, summary, files, task_id, created_at) VALUES (?, 'task.handoff_limit', ?, ?, ?, ?)",
@@ -1564,6 +1945,7 @@ class AgentBusStore:
             ],
             "watchers": watchers_map,
             "triggers": self.list_triggers(),
+            "deliveries": self.list_deliveries(limit=100),
             "events": self.get_events_since(since_seq=max(0, self.latest_event_seq() - 30), limit=30),
             "checkpoints": self.list_checkpoints(limit=30),
             "memory": self.search_memory(limit=100),

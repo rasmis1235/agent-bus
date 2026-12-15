@@ -305,8 +305,20 @@ async function refreshSnapshot() {{
       </div>`;
     }}).join("");
 
+    const delivByMsg = {{}};
+    (snap.deliveries || []).forEach(d => {{
+      if (!delivByMsg[d.messageId]) delivByMsg[d.messageId] = [];
+      delivByMsg[d.messageId].push(d);
+    }});
+
     const mEl = document.getElementById("messages-list");
-    mEl.innerHTML = snap.messages.length ? snap.messages.map(m => `
+    mEl.innerHTML = snap.messages.length ? snap.messages.map(m => {{
+      const dels = delivByMsg[m.messageId] || [];
+      const delHtml = dels.map(d => {{
+        const stColor = d.status === "acked" ? "var(--green)" : (d.status === "delivered" ? "var(--cyan)" : (d.status === "failed" ? "var(--red)" : "var(--amber)"));
+        return `<span class="badge" style="border-color:${{stColor}};color:${{stColor}};">${{esc(d.targetAgent)}}: ${{esc(d.status)}} (${{esc(d.channel)}} #${{d.attemptCount}})</span>`;
+      }}).join(" ");
+      return `
       <div class="item">
         <div class="row">
           <strong>${{esc(m.fromAgent)}} -> ${{esc(m.toAgent)}}</strong>
@@ -314,8 +326,12 @@ async function refreshSnapshot() {{
         </div>
         ${{m.subject ? `<div style="font-weight:600;margin-top:3px;">${{esc(m.subject)}}</div>` : ""}}
         <div style="margin-top:3px;">${{esc(m.body)}}</div>
-      </div>
-    `).join("") : '<div class="muted">No cross-agent messages yet.</div>';
+        <div class="row" style="margin-top:6px;flex-wrap:wrap;gap:6px;">
+          <div>${{delHtml || '<span class="badge">bus</span>'}}</div>
+          <button class="mini secondary" onclick="ackMsg('${{esc(m.messageId)}}', '${{esc(m.toAgent)}}')">Ack</button>
+        </div>
+      </div>`;
+    }}).join("") : '<div class="muted">No cross-agent messages yet.</div>';
 
     const logEl = document.getElementById("changelog-list");
     const cpHtml = (snap.checkpoints || []).slice(0, 6).map(cp => `
@@ -393,6 +409,12 @@ async function sendMsg() {{
   refreshSnapshot();
 }}
 
+async function ackMsg(messageId, toAgent) {{
+  const agentId = (toAgent && toAgent !== "all") ? toAgent : "human";
+  await api("/api/tool/delivery_ack", {{ agentId, messageId }});
+  refreshSnapshot();
+}}
+
 let soundOn = true;
 
 function toggleSound() {{
@@ -433,14 +455,14 @@ function startEventStream() {{
   es.addEventListener("ready", () => {{
     document.getElementById("sse-pill").textContent = "Live Auto-Ping ●";
   }});
-  ["task.done", "task.in_review", "task.blocked", "task.handoff_limit", "task.handoff_ready", "task.created", "task.delegated", "message.sent"].forEach(evName => {{
+  ["ping.visible", "delivery.delivered", "delivery.retry_scheduled", "delivery.failed", "delivery.acked", "task.done", "task.in_review", "task.blocked", "task.handoff_limit", "task.handoff_ready", "task.created", "task.delegated", "message.sent"].forEach(evName => {{
     es.addEventListener(evName, (e) => {{
       try {{
         const data = JSON.parse(e.data);
         const p = data.payload || {{}};
-        const detail = p.title || p.subject || p.body || ("from " + (data.fromAgent || "agent"));
+        const detail = p.title || p.subject || p.body || p.snippet || ("from " + (data.fromAgent || "agent"));
         showToast("AUTO-PING · " + evName, `${{data.taskId ? data.taskId + ": " : ""}}${{detail}}`);
-        if (evName !== "task.created") playPing();
+        if (evName !== "task.created" && evName !== "delivery.acked") playPing();
       }} catch (_err) {{}}
       refreshSnapshot();
     }});

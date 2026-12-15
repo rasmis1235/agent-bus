@@ -5,22 +5,18 @@ from __future__ import annotations
 import json
 import os
 import secrets
-import shlex
-import subprocess
-import sys
 import threading
-import urllib.error
-import urllib.request
+import urllib.parse
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
 
 from agent_bus import __version__
 from agent_bus.dashboard import render_dashboard_html
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter
+from agent_bus.notify import deliver_due_message, sanitized_runtime_view
 from agent_bus.store import AgentBusStore
 
 DEFAULT_PORT_START = 47320
@@ -43,77 +39,6 @@ def write_daemon_manifest(repo_dir: Path, *, host: str, port: int, token: str) -
     return manifest_path
 
 
-def _split_cmd(raw: str) -> list[str]:
-    tokens = shlex.split(raw, posix=(sys.platform != "win32"))
-    return [
-        tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-        for tok in tokens
-    ]
-
-
-def _fire_trigger_async(store: AgentBusStore, trigger: dict[str, Any], event: dict[str, Any]) -> None:
-    """Invoke webhook or CLI auto-wake command in a worker thread so event dispatching never blocks."""
-
-    def _run() -> None:
-        webhook = str(trigger.get("webhookUrl") or "").strip()
-        cli_cmd = str(trigger.get("cliCmd") or "").strip()
-        aid = str(trigger["agentId"])
-        if webhook:
-            try:
-                body = json.dumps({"repo": str(store.repo_dir), "targetAgent": aid, "event": event}).encode("utf-8")
-                req = urllib.request.Request(
-                    webhook,
-                    data=body,
-                    method="POST",
-                    headers={"Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=5.0):
-                    pass
-                store.append_changelog(
-                    agent_id="agent-bus",
-                    action="auto_ping.webhook",
-                    summary=f"Auto-pinged '{aid}' webhook for {event['eventType']}",
-                    task_id=str(event.get("taskId") or ""),
-                )
-            except Exception as exc:  # noqa: BLE001
-                store.append_changelog(
-                    agent_id="agent-bus",
-                    action="auto_ping.webhook_failed",
-                    summary=f"Webhook ping to '{aid}' failed: {exc}",
-                    task_id=str(event.get("taskId") or ""),
-                )
-
-        if cli_cmd:
-            prompt_msg = (
-                f"[AgentBus AUTO-PING for {aid}]\n"
-                f"Event: {event['eventType']} from '{event.get('fromAgent')}' (taskId={event.get('taskId')})\n"
-                f"Payload: {json.dumps(event.get('payload') or {})}\n"
-                f"Check repo_briefing(agentId='{aid}') on {store.repo_dir} to review or continue."
-            )
-            try:
-                tokens = _split_cmd(cli_cmd)
-                if "{prompt}" in tokens:
-                    cmd_exec = [prompt_msg if t == "{prompt}" else t for t in tokens]
-                    proc = subprocess.run(cmd_exec, cwd=store.repo_dir, text=True, capture_output=True, timeout=120)
-                else:
-                    proc = subprocess.run(tokens, cwd=store.repo_dir, input=prompt_msg, text=True, capture_output=True, timeout=120)
-                store.append_changelog(
-                    agent_id="agent-bus",
-                    action="auto_ping.cli_woken",
-                    summary=f"Auto-woke '{aid}' CLI (exit={proc.returncode}) for {event['eventType']}",
-                    task_id=str(event.get("taskId") or ""),
-                )
-            except Exception as exc:  # noqa: BLE001
-                store.append_changelog(
-                    agent_id="agent-bus",
-                    action="auto_ping.cli_failed",
-                    summary=f"Auto-wake CLI for '{aid}' failed: {exc}",
-                    task_id=str(event.get("taskId") or ""),
-                )
-
-    threading.Thread(target=_run, daemon=True).start()
-
-
 class AgentBusHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that cleanly tears down the background event dispatcher."""
 
@@ -133,6 +58,7 @@ def create_http_server(
     port: int = DEFAULT_PORT_START,
     auth_token: str | None = None,
     require_auth: bool = True,
+    retry_delay_seconds: float | None = None,
 ) -> tuple[AgentBusHTTPServer, str, AgentBusStore, Path]:
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError(f"Refusing non-loopback bind host '{host}'; AgentBus enforces loopback-only binding.")
@@ -143,34 +69,91 @@ def create_http_server(
     token = (auth_token if auth_token is not None else secrets.token_hex(24)) if require_auth else ""
     dashboard_html = render_dashboard_html(token).encode("utf-8")
     stop_event = threading.Event()
+    retry_env = os.environ.get("AGENTBUS_RETRY_DELAY_S", "").strip()
+    fixed_retry_s = retry_delay_seconds if retry_delay_seconds is not None else (float(retry_env) if retry_env else None)
+
+    def _deliver_worker(delivery: dict[str, Any], triggers: list[dict[str, Any]]) -> None:
+        if stop_event.is_set():
+            return
+        try:
+            ok, channel, response, error = deliver_due_message(store, delivery, triggers)
+            store.record_delivery_attempt(
+                delivery["deliveryId"],
+                success=ok,
+                channel=channel,
+                response=response,
+                error=error,
+                retry_delay_seconds=fixed_retry_s,
+            )
+        except Exception as exc:  # noqa: BLE001
+            try:
+                store.record_delivery_attempt(
+                    delivery["deliveryId"],
+                    success=False,
+                    channel=delivery.get("channel") or "bus",
+                    error=str(exc),
+                    retry_delay_seconds=fixed_retry_s,
+                )
+            except Exception:
+                pass
 
     def _dispatcher_loop() -> None:
         cursor = store.latest_event_seq()
         while not stop_event.is_set():
             try:
+                due = store.claim_due_deliveries(limit=25)
+                if due:
+                    triggers = store.list_triggers()
+                    for item in due:
+                        threading.Thread(
+                            target=_deliver_worker,
+                            args=(item, triggers),
+                            daemon=True,
+                        ).start()
+
                 events = store.get_events_since(since_seq=cursor, limit=50)
                 if events:
                     triggers = store.list_triggers()
                     for ev in events:
                         cursor = max(cursor, int(ev["seq"]))
+                        ev_type = str(ev.get("eventType") or "")
+                        if ev_type not in {"task.done", "task.in_review", "task.blocked", "task.handoff_limit"}:
+                            continue
+                        # Auto-pinged agents already get a message_deliveries row (handled with retries above);
+                        # only fire here for wildcard/extra subscribers not covered by autoPingedAgents.
+                        ev_payload = ev.get("payload") or {}
+                        pinged = set(ev_payload.get("autoPingedAgents") or [])
                         to_raw = str(ev.get("toAgent") or "")
                         targets = {t.strip() for t in to_raw.split(",") if t.strip()}
-                        ev_type = str(ev.get("eventType") or "")
                         for trig in triggers:
                             if not trig.get("enabled"):
                                 continue
                             aid = str(trig["agentId"])
-                            if aid == ev.get("fromAgent"):
+                            if aid == ev.get("fromAgent") or aid in pinged:
                                 continue
                             allowed = set(trig.get("events") or [])
                             if allowed and ev_type not in allowed:
                                 continue
                             if aid in targets or "all" in targets or "*" in targets:
-                                _fire_trigger_async(store, trig, ev)
+                                synthetic_delivery = {
+                                    "deliveryId": f"E-{ev['seq']}",
+                                    "messageId": f"EV-{ev['seq']}",
+                                    "targetAgent": aid,
+                                    "fromAgent": ev.get("fromAgent") or "unknown",
+                                    "taskId": ev.get("taskId") or "",
+                                    "subject": f"[AUTO-PING] Task {ev.get('taskId') or ''} -> {ev_type.split('.', 1)[1]}: {ev_payload.get('title') or ''}".strip(),
+                                    "body": json.dumps(ev_payload),
+                                    "attemptCount": 1,
+                                }
+                                threading.Thread(
+                                    target=deliver_due_message,
+                                    args=(store, synthetic_delivery, [trig]),
+                                    daemon=True,
+                                ).start()
             except Exception:
                 pass
             with store._event_cv:
-                store._event_cv.wait(timeout=0.5)
+                store._event_cv.wait(timeout=0.25)
 
     threading.Thread(target=_dispatcher_loop, daemon=True).start()
 
@@ -193,7 +176,7 @@ def create_http_server(
             if self.headers.get("Authorization") == f"Bearer {token}":
                 return True
             if allow_query_token and "?" in self.path:
-                qs = parse_qs(self.path.split("?", 1)[1])
+                qs = urllib.parse.parse_qs(self.path.split("?", 1)[1])
                 if qs.get("token", [""])[0] == token:
                     return True
             return False
@@ -226,6 +209,25 @@ def create_http_server(
                         "pid": os.getpid(),
                         "port": self.server.server_address[1],
                         "repo": str(store.repo_dir),
+                        "runtimeBindings": sanitized_runtime_view(store.repo_dir),
+                    },
+                )
+                return
+
+            if path == "/api/deliveries":
+                if not self._authorized():
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                    return
+                qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "deliveries": store.list_deliveries(
+                            target_agent=qs.get("target", [""])[0],
+                            status=qs.get("status", [""])[0],
+                            message_id=qs.get("messageId", [""])[0],
+                            limit=int(qs.get("limit", ["100"])[0] or "100"),
+                        )
                     },
                 )
                 return
@@ -241,7 +243,7 @@ def create_http_server(
                 if not self._authorized():
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
                     return
-                qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
                 since = int(qs.get("since", ["0"])[0] or "0")
                 events = store.get_events_since(since_seq=since, limit=100)
                 self._send_json(HTTPStatus.OK, {"latestSeq": store.latest_event_seq(), "events": events})
@@ -257,7 +259,7 @@ def create_http_server(
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
 
-                qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
                 seq = int(qs.get("since", [str(store.latest_event_seq())])[0] or "0")
                 try:
                     self.wfile.write(f"event: ready\ndata: {json.dumps({'seq': seq})}\n\n".encode("utf-8"))

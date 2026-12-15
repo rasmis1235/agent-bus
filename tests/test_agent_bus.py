@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,6 +22,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 from agent_bus.cli import main as cli_main
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter
+from agent_bus.notify import discover_codex_thread, evaluate_hook, update_runtime
 from agent_bus.server import create_http_server
 from agent_bus.setup_wizard import run_auto_setup
 from agent_bus.store import AgentBusStore, paths_overlap
@@ -548,6 +551,316 @@ class TestAgentBus(unittest.TestCase):
         finally:
             hook_srv.shutdown()
             hook_srv.server_close()
+
+    def test_incoming_message_retries_visible_ping_and_delivery_ack(self) -> None:
+        attempts: list[int] = []
+        delivered_payloads: list[dict[str, Any]] = []
+        delivered_ev = threading.Event()
+
+        class FlakyWebhookHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                attempts.append(len(attempts) + 1)
+                if len(attempts) < 3:
+                    self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+                    self.end_headers()
+                    return
+                delivered_payloads.append(payload)
+                delivered_ev.set()
+                self.send_response(HTTPStatus.OK)
+                self.end_headers()
+
+        wh_srv = ThreadingHTTPServer(("127.0.0.1", 0), FlakyWebhookHandler)
+        wh_port = wh_srv.server_address[1]
+        threading.Thread(target=wh_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                srv, token, store, manifest = create_http_server(
+                    repo,
+                    host="127.0.0.1",
+                    port=0,
+                    auth_token="retry-tok",
+                    retry_delay_seconds=0.1,
+                )
+                port = srv.server_address[1]
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+                sse_events: list[str] = []
+                sse_ping_ev = threading.Event()
+
+                def _read_sse() -> None:
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/events?since=0&token={token}")
+                    try:
+                        with urllib.request.urlopen(req, timeout=8) as resp:
+                            for raw in resp:
+                                line = raw.decode("utf-8", errors="replace").strip()
+                                if line.startswith("event:"):
+                                    ev_name = line.split(":", 1)[1].strip()
+                                    sse_events.append(ev_name)
+                                    if ev_name == "ping.visible":
+                                        sse_ping_ev.set()
+                                        return
+                    except Exception:
+                        return
+
+                sse_thread = threading.Thread(target=_read_sse, daemon=True)
+                sse_thread.start()
+                time.sleep(0.1)
+
+                try:
+                    store.register_agent(agent_id="antigravity-lead", client="antigravity")
+                    store.register_agent(agent_id="codex-nexarith", client="codex")
+                    store.register_trigger(
+                        agent_id="codex-nexarith",
+                        webhook_url=f"http://127.0.0.1:{wh_port}/wake",
+                    )
+
+                    sent = store.send_message(
+                        from_agent="antigravity-lead",
+                        to_agent="codex-nexarith",
+                        subject="Ping after validation",
+                        body="Please verify Nexarith checkpoint integrity.",
+                        priority="high",
+                    )
+
+                    self.assertTrue(delivered_ev.wait(timeout=6.0), "Delivery did not succeed after retries")
+                    self.assertTrue(sse_ping_ev.wait(timeout=4.0), f"SSE visible ping missing; saw {sse_events}")
+                    self.assertEqual(len(attempts), 3)
+                    self.assertEqual(delivered_payloads[0]["messageId"], sent["messageId"])
+                    self.assertIn("ping.visible", sse_events)
+
+                    # Verify delivery record reflects 3 attempts and delivered status
+                    delivs = store.list_deliveries(message_id=sent["messageId"])
+                    self.assertEqual(len(delivs), 1)
+                    self.assertEqual(delivs[0]["status"], "delivered")
+                    self.assertEqual(delivs[0]["attemptCount"], 3)
+
+                    # Delivery acknowledgment transitions status to acked
+                    acked = store.ack_delivery(agent_id="codex-nexarith", delivery_id=delivs[0]["deliveryId"])
+                    self.assertEqual(acked["status"], "acked")
+                    after = store.list_deliveries(message_id=sent["messageId"])
+                    self.assertEqual(after[0]["status"], "acked")
+                    self.assertTrue(bool(after[0]["ackedAt"]))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+                    if manifest.exists():
+                        manifest.unlink()
+        finally:
+            wh_srv.shutdown()
+            wh_srv.server_close()
+
+    def test_hooks_inject_pings_without_manual_inbox_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            store = AgentBusStore(repo)
+            try:
+                store.register_agent(agent_id="antigravity-lead", client="antigravity")
+                store.register_agent(agent_id="codex-nexarith", client="codex")
+                store.register_agent(agent_id="claude-reviewer", client="claude")
+
+                m1 = store.send_message(
+                    from_agent="codex-nexarith",
+                    to_agent="antigravity-lead",
+                    subject="Training epoch finished",
+                    body="Metrics look clean; ready for evaluation.",
+                    priority="high",
+                )
+                m2 = store.send_message(
+                    from_agent="antigravity-lead",
+                    to_agent="codex-nexarith",
+                    subject="Run eval suite",
+                    body="Please run pytest -q without interrupting training.",
+                )
+                m3 = store.send_message(
+                    from_agent="antigravity-lead",
+                    to_agent="claude-reviewer",
+                    subject="Review diff",
+                    body="Check auth middleware changes.",
+                )
+            finally:
+                store.close()
+
+            agy_pre = evaluate_hook(
+                repo,
+                client="antigravity",
+                event="PreInvocation",
+                raw_stdin=json.dumps({"conversationId": "conv-1", "invocationNum": 0}),
+            )
+            self.assertIn("injectSteps", agy_pre)
+            self.assertIn("Training epoch finished", agy_pre["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Stop hook blocks exit while unacked pings have not yet triggered a Stop continuation
+            agy_stop = evaluate_hook(
+                repo,
+                client="antigravity",
+                event="Stop",
+                raw_stdin=json.dumps({"conversationId": "conv-1", "continuationActive": False}),
+            )
+            self.assertEqual(agy_stop.get("decision"), "continue")
+            self.assertIn(m1["messageId"], agy_stop.get("reason", ""))
+
+            codex_prompt = evaluate_hook(
+                repo,
+                client="codex",
+                event="UserPromptSubmit",
+                raw_stdin=json.dumps({"thread_id": "thr-1"}),
+            )
+            self.assertEqual(codex_prompt["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+            self.assertIn(m2["messageId"], codex_prompt["hookSpecificOutput"]["additionalContext"])
+
+            claude_stop = evaluate_hook(
+                repo,
+                client="claude",
+                event="Stop",
+                raw_stdin=json.dumps({"session_id": "cl-1"}),
+            )
+            self.assertEqual(claude_stop.get("decision"), "block")
+            self.assertIn(m3["messageId"], claude_stop.get("reason", ""))
+
+            # Once acked, hooks become silent no-ops
+            store = AgentBusStore(repo)
+            try:
+                store.ack_messages(agent_id="antigravity-lead", message_ids=[m1["messageId"]])
+            finally:
+                store.close()
+            agy_after = evaluate_hook(
+                repo,
+                client="antigravity",
+                event="PreInvocation",
+                raw_stdin=json.dumps({"conversationId": "conv-2"}),
+            )
+            self.assertEqual(agy_after, {})
+
+    def test_mcp_resource_subscription_and_stdio_push_notification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_store = AgentBusStore(repo)
+            init_store.close()
+            env = {**dict(__import__("os").environ), "PYTHONPATH": str(SRC_DIR), "PYTHONUNBUFFERED": "1"}
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-m", "agent_bus", "mcp", "--repo", str(repo)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+                proc.stdin.flush()
+                init_resp = json.loads(proc.stdout.readline())
+                self.assertTrue(init_resp["result"]["capabilities"]["resources"]["subscribe"])
+
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "resources/subscribe",
+                            "params": {"uri": "agentbus://inbox/all"},
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+                sub_resp = json.loads(proc.stdout.readline())
+                self.assertEqual(sub_resp["result"], {})
+
+                # Inject an incoming message via another store handle
+                store = AgentBusStore(repo)
+                try:
+                    store.send_message(
+                        from_agent="codex-nexarith",
+                        to_agent="antigravity-lead",
+                        subject="MCP push verify",
+                        body="Confirm resource notification pushes over stdio.",
+                    )
+                finally:
+                    store.close()
+
+                # Read async push notifications with a non-hanging reader thread
+                seen_methods: list[str] = []
+                got_push = threading.Event()
+
+                def _read_push() -> None:
+                    assert proc.stdout is not None
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        msg = json.loads(line)
+                        if "method" in msg:
+                            seen_methods.append(msg["method"])
+                            if "notifications/resources/updated" in seen_methods:
+                                got_push.set()
+                                return
+
+                rt = threading.Thread(target=_read_push, daemon=True)
+                rt.start()
+                self.assertTrue(got_push.wait(timeout=6.0), f"Did not receive MCP push notification; got {seen_methods}")
+                self.assertIn("notifications/resources/updated", seen_methods)
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_setup_installs_hooks_and_codex_thread_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "my-proj"
+            repo.mkdir()
+            fake_home = root / "home"
+            (fake_home / ".gemini").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "hooks": {"Notification": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}),
+                encoding="utf-8",
+            )
+            # Create an isolated synthetic Codex state_5.sqlite matching repo
+            c_db = sqlite3.connect(str(fake_home / ".codex" / "state_5.sqlite"))
+            c_db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, updated_at INTEGER)")
+            c_db.execute("INSERT INTO threads VALUES ('thr-nex-123', ?, 'Working on my-proj', 100)", (str(repo.resolve()),))
+            c_db.commit()
+            c_db.close()
+
+            discovered = discover_codex_thread(repo, codex_home=fake_home / ".codex")
+            self.assertEqual(discovered, "thr-nex-123")
+
+            res = run_auto_setup(repo, home_dir=fake_home, start_daemon=False)
+            self.assertEqual(res["codexThreadBound"], "thr-nex-123")
+            self.assertTrue((repo / ".agents" / "hooks.json").is_file())
+            self.assertTrue((repo / ".codex" / "hooks.json").is_file())
+            self.assertTrue((repo / ".claude" / "settings.json").is_file())
+
+            # Existing Claude setting keys + hooks preserved alongside AgentBus hooks
+            cl_global = json.loads((fake_home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(cl_global["model"], "sonnet")
+            self.assertIn("Notification", cl_global["hooks"])
+            self.assertIn("Stop", cl_global["hooks"])
+
+            # Runtime view never exposes secret CSRF tokens
+            update_runtime(repo, "antigravity", {"lsAddress": "127.0.0.1:9999", "csrfToken": "secret-csrf-xyz"})
+            from agent_bus.notify import sanitized_runtime_view
+            safe_rt = sanitized_runtime_view(repo)
+            self.assertNotIn("csrfToken", safe_rt["antigravity"])
+            self.assertTrue(safe_rt["antigravity"]["hasCsrfToken"])
 
 
 if __name__ == "__main__":

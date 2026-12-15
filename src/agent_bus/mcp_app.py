@@ -1,10 +1,12 @@
-"""MCP JSON-RPC 2.0 application (19 tools) with auto-reconnect daemon/SQLite backend."""
+"""MCP JSON-RPC 2.0 application (24 tools + Resource Subscriptions & Push Notifications)."""
 
 from __future__ import annotations
 
 import http.client
 import json
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -308,6 +310,47 @@ TOOLS: list[dict[str, Any]] = [
         },
         required=["agentId"],
     ),
+    _tool(
+        "delivery_ack",
+        "Acknowledge receipt of a pushed message delivery (deliveryId or messageId), stopping retries and marking delivery status as 'acked'.",
+        {
+            "agentId": {"type": "string"},
+            "deliveryId": {"type": "string"},
+            "messageId": {"type": "string"},
+        },
+        required=["agentId"],
+    ),
+    _tool(
+        "delivery_list",
+        "List message delivery records, retry attempt counts, channels, and acknowledgment timestamps.",
+        {
+            "targetAgent": {"type": "string", "default": ""},
+            "status": {"type": "string", "default": ""},
+            "messageId": {"type": "string", "default": ""},
+            "limit": {"type": "integer", "default": 50},
+        },
+    ),
+]
+
+MCP_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "agentbus://inbox/all",
+        "name": "AgentBus Live Inbox & Pending Pings",
+        "description": "Unacknowledged cross-agent messages and live pings on this repository.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "agentbus://deliveries",
+        "name": "AgentBus Message Deliveries",
+        "description": "Delivery attempts, retries, channels, and acknowledgment state.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "agentbus://briefing",
+        "name": "AgentBus Live Repo Briefing",
+        "description": "Active agents, claimed path zones, open tasks, memory, and changelog.",
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -555,17 +598,47 @@ class HybridStoreRouter:
                 timeout_seconds=float(args.get("timeoutSeconds") or 30.0),
                 target_statuses=list(args["targetStatuses"]) if "targetStatuses" in args else None,
             )
+        if name == "delivery_ack":
+            return s.ack_delivery(
+                agent_id=str(args["agentId"]),
+                delivery_id=str(args.get("deliveryId") or ""),
+                message_id=str(args.get("messageId") or ""),
+            )
+        if name == "delivery_list":
+            return {
+                "deliveries": s.list_deliveries(
+                    target_agent=str(args.get("targetAgent") or ""),
+                    status=str(args.get("status") or ""),
+                    message_id=str(args.get("messageId") or ""),
+                    limit=int(args.get("limit") or 50),
+                )
+            }
         raise ValueError(f"Unknown tool: {name}")
 
 
 class AgentBusMcpApp:
-    """MCP JSON-RPC 2.0 handler shared between stdio and Streamable HTTP transports."""
+    """MCP JSON-RPC 2.0 handler with resource subscriptions and push notifications."""
 
     def __init__(self, router: HybridStoreRouter) -> None:
         self.router = router
+        self.subscribed_uris: set[str] = set()
 
     def call_tool(self, name: str, args: dict[str, Any]) -> Any:
         return self.router.dispatch(name, args)
+
+    def read_resource(self, uri: str) -> str:
+        if uri == "agentbus://deliveries":
+            return json.dumps(self.call_tool("delivery_list", {"limit": 100}), indent=2)
+        if uri == "agentbus://briefing":
+            return json.dumps(self.call_tool("repo_briefing", {}), indent=2)
+        if uri.startswith("agentbus://inbox/"):
+            target = uri[len("agentbus://inbox/") :] or "all"
+            if target == "all":
+                brief = self.call_tool("repo_briefing", {})
+                deliveries = self.call_tool("delivery_list", {"limit": 50})
+                return json.dumps({"briefing": brief, **deliveries}, indent=2)
+            return json.dumps(self.call_tool("message_inbox", {"agentId": target, "unreadOnly": True}), indent=2)
+        raise ValueError(f"Unknown resource URI: {uri}")
 
     def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         req_id = msg.get("id")
@@ -587,7 +660,11 @@ class AgentBusMcpApp:
                     "id": req_id,
                     "result": {
                         "protocolVersion": proto,
-                        "capabilities": {"tools": {"listChanged": False}},
+                        "capabilities": {
+                            "tools": {"listChanged": False},
+                            "resources": {"subscribe": True, "listChanged": False},
+                            "logging": {},
+                        },
                         "serverInfo": {"name": "agent-bus", "version": __version__},
                     },
                 }
@@ -597,6 +674,30 @@ class AgentBusMcpApp:
 
             if method == "tools/list":
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+            if method == "resources/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": MCP_RESOURCES}}
+
+            if method == "resources/read":
+                uri = str(params.get("uri") or "")
+                text = self.read_resource(uri)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]},
+                }
+
+            if method == "resources/subscribe":
+                uri = str(params.get("uri") or "")
+                if not uri:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "uri is required"}}
+                self.subscribed_uris.add(uri)
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+            if method == "resources/unsubscribe":
+                uri = str(params.get("uri") or "")
+                self.subscribed_uris.discard(uri)
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
@@ -626,21 +727,105 @@ class AgentBusMcpApp:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
 
 
-def serve_stdio(app: AgentBusMcpApp) -> int:
-    """Run MCP server over line-delimited JSON-RPC stdio."""
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+def _poll_events_via_daemon_or_store(router: HybridStoreRouter, since_seq: int) -> tuple[int, list[dict[str, Any]]]:
+    manifest_path = router.daemon_file
+    if manifest_path.is_file():
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
-            sys.stdout.flush()
-            continue
+            m = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            host = str(m.get("host") or "127.0.0.1")
+            port = int(m["port"])
+            token = str(m.get("token") or "")
+            req = urllib.request.Request(
+                f"http://{host}:{port}/api/events/poll?since={since_seq}",
+                headers={"Authorization": f"Bearer {token}"} if token else {},
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return int(data.get("latestSeq") or since_seq), list(data.get("events") or [])
+        except Exception:  # noqa: BLE001
+            pass
+    s = router._get_direct_store()
+    latest = s.latest_event_seq()
+    evs = s.get_events_since(since_seq=since_seq, limit=50) if latest > since_seq else []
+    return latest, evs
 
-        resp = app.handle_jsonrpc(msg)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
+
+def serve_stdio(app: AgentBusMcpApp, *, push_poll_interval: float = 0.5) -> int:
+    """Run MCP server over line-delimited JSON-RPC stdio with background resource/log push."""
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(line_buffering=True, write_through=True)  # type: ignore[call-arg]
+        except Exception:  # noqa: BLE001
+            pass
+    stdout_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def _emit(payload: dict[str, Any]) -> None:
+        line = json.dumps(payload) + "\n"
+        with stdout_lock:
+            sys.stdout.write(line)
             sys.stdout.flush()
+
+    try:
+        initial_seq, _ = _poll_events_via_daemon_or_store(app.router, 0)
+    except Exception:  # noqa: BLE001
+        initial_seq = 0
+
+    def _push_loop() -> None:
+        seq = initial_seq
+        while not stop_event.is_set():
+            try:
+                latest, evs = _poll_events_via_daemon_or_store(app.router, seq)
+                if evs:
+                    for ev in evs:
+                        seq = max(seq, int(ev["seq"]))
+                        if ev.get("eventType") in {"message.sent", "ping.visible", "delivery.delivered", "task.done", "task.handoff_limit"}:
+                            if app.subscribed_uris:
+                                for uri in sorted(app.subscribed_uris):
+                                    _emit(
+                                        {
+                                            "jsonrpc": "2.0",
+                                            "method": "notifications/resources/updated",
+                                            "params": {"uri": uri},
+                                        }
+                                    )
+                            _emit(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/message",
+                                    "params": {
+                                        "level": "notice",
+                                        "logger": "agent-bus",
+                                        "data": ev,
+                                    },
+                                }
+                            )
+                else:
+                    seq = max(seq, latest)
+            except Exception:  # noqa: BLE001
+                pass
+            stop_event.wait(timeout=push_poll_interval)
+
+    pusher = threading.Thread(target=_push_loop, daemon=True)
+    pusher.start()
+    try:
+        while not stop_event.is_set():
+            raw_line = sys.stdin.readline()
+            if raw_line == "":
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                continue
+
+            resp = app.handle_jsonrpc(msg)
+            if resp is not None:
+                _emit(resp)
+    finally:
+        stop_event.set()
+        pusher.join(timeout=1.0)
     return 0

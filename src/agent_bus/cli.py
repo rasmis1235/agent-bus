@@ -14,6 +14,7 @@ from typing import Any
 
 from agent_bus import __version__
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter, serve_stdio
+from agent_bus.notify import discover_codex_thread, evaluate_hook, find_codex_binary, update_runtime
 from agent_bus.server import DEFAULT_PORT_START, create_http_server
 from agent_bus.setup_wizard import run_auto_setup, start_daemon_background
 from agent_bus.store import AgentBusStore
@@ -602,6 +603,75 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         return 0
 
 
+def _cmd_hook(args: argparse.Namespace) -> int:
+    """Lifecycle hook adapter for Antigravity, Codex, and Claude Code (always fails open)."""
+    repo_dir = Path(args.repo).resolve()
+    if not (repo_dir / ".agentbus" / "bus.db").is_file():
+        print("{}")
+        return 0
+    raw_stdin = ""
+    try:
+        if sys.stdin is not None and not sys.stdin.isatty():
+            raw_stdin = sys.stdin.read()
+    except OSError:
+        raw_stdin = ""
+    try:
+        out = evaluate_hook(
+            repo_dir,
+            client=args.client,
+            event=args.event,
+            raw_stdin=raw_stdin,
+            agent_id=args.agent or "",
+        )
+        print(json.dumps(out))
+    except Exception:  # noqa: BLE001
+        print("{}")
+    return 0
+
+
+def _cmd_bind(args: argparse.Namespace) -> int:
+    """Bind an active Codex thread, Claude session, or Antigravity wake preference to this repo."""
+    repo_dir = Path(args.repo).resolve()
+    updates: dict[str, Any] = {}
+    if args.client == "codex":
+        tid = (args.thread or "").strip() or (discover_codex_thread(repo_dir) or "")
+        if tid:
+            updates["threadId"] = tid
+        bin_path = find_codex_binary()
+        if bin_path:
+            updates["codexBin"] = bin_path
+        if args.auto_wake:
+            updates["autoWake"] = True
+    elif args.client == "claude":
+        if args.session:
+            updates["sessionId"] = args.session.strip()
+        if args.auto_wake:
+            updates["autoWake"] = True
+    elif args.client == "antigravity":
+        if args.auto_wake:
+            updates["autoSpawnConversation"] = True
+    if args.strict:
+        updates["strictWake"] = True
+    data = update_runtime(repo_dir, args.client, updates)
+    print(json.dumps({"ok": True, "client": args.client, "binding": data.get(args.client, {})}, indent=2))
+    return 0
+
+
+def _cmd_deliveries(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    router = HybridStoreRouter(repo_dir)
+    try:
+        res = router.dispatch(
+            "delivery_list",
+            {"targetAgent": args.agent or "", "status": args.status or "", "limit": args.limit},
+        )
+        print(json.dumps(res, indent=2))
+    finally:
+        if router._store is not None:
+            router._store.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-bus", description="Live multi-agent mediator for shared tasks, path locks, inbox, memory & changelog.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -791,6 +861,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--on-event-cmd", default="", help="Optional shell command invoked on each incoming ping")
     p_watch.add_argument("--interval", type=float, default=0.5)
     p_watch.set_defaults(func=_cmd_watch)
+
+    p_hook = sub.add_parser("hook", help="Execute client lifecycle hook (antigravity/codex/claude) to auto-inject pings")
+    p_hook.add_argument("--repo", default=".")
+    p_hook.add_argument("--client", required=True, choices=["antigravity", "codex", "claude"])
+    p_hook.add_argument("--event", required=True)
+    p_hook.add_argument("--agent", default="")
+    p_hook.set_defaults(func=_cmd_hook)
+
+    p_bind = sub.add_parser("bind", help="Bind an active Codex thread or Claude/Antigravity wake target for auto-wake")
+    p_bind.add_argument("--repo", default=".")
+    p_bind.add_argument("--client", required=True, choices=["antigravity", "codex", "claude"])
+    p_bind.add_argument("--thread", default="", help="Codex thread UUID or exact session name")
+    p_bind.add_argument("--session", default="", help="Claude Code session ID")
+    p_bind.add_argument("--auto-wake", action="store_true")
+    p_bind.add_argument("--strict", action="store_true", help="Mark delivery failed/retrying if native wake fails")
+    p_bind.set_defaults(func=_cmd_bind)
+
+    p_deliv = sub.add_parser("deliveries", help="Inspect message delivery attempts, retries, channels, and ack state")
+    p_deliv.add_argument("--repo", default=".")
+    p_deliv.add_argument("--agent", default="")
+    p_deliv.add_argument("--status", default="")
+    p_deliv.add_argument("--limit", type=int, default=50)
+    p_deliv.set_defaults(func=_cmd_deliveries)
 
     return parser
 
