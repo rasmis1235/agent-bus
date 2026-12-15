@@ -117,7 +117,11 @@ def _workspace_matches(repo_dir: Path, workspace_paths: Any) -> bool:
     for wp in workspace_paths:
         if not isinstance(wp, str) or not wp.strip():
             continue
-        wp_norm = str(Path(wp)).replace("\\", "/").rstrip("/").lower()
+        try:
+            wp_resolved = Path(wp).resolve()
+        except OSError:
+            wp_resolved = Path(wp)
+        wp_norm = str(wp_resolved).replace("\\", "/").rstrip("/").lower()
         if wp_norm == repo_norm:
             return True
     return False
