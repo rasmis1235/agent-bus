@@ -126,17 +126,40 @@ def _record_runtime_from_hook(repo_dir: Path, client: str, payload: dict[str, An
 
 
 def find_codex_binary() -> str | None:
-    """Locate a Codex binary supporting `codex queue`, preferring WindowsApps Codex desktop CLI when present."""
+    """Locate a Codex binary supporting `codex queue`, preferring Codex Desktop's CLI on Windows."""
     if os.name == "nt":
-        winapps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
-        if winapps.is_dir():
-            candidates = sorted(
-                winapps.glob("OpenAI.Codex_*/app/resources/codex.exe"),
-                reverse=True,
+        # 1. Check $CODEX_HOME/config.toml CODEX_CLI_PATH (WindowsApps ACL hides directory globbing)
+        codex_cfg = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "config.toml"
+        if codex_cfg.is_file():
+            try:
+                raw = codex_cfg.read_text(encoding="utf-8-sig")
+                for line in raw.splitlines():
+                    if "CODEX_CLI_PATH" in line and "=" in line:
+                        cand = line.split("=", 1)[1].strip().strip("'\"").replace("\\\\", "\\")
+                        if cand and Path(cand).is_file():
+                            return cand
+            except OSError:
+                pass
+        # 2. Query AppX package location if installed from Microsoft Store
+        try:
+            ps = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InstallLocation)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
             )
-            for cand in candidates:
-                if cand.is_file():
-                    return str(cand)
+            install_loc = ps.stdout.strip()
+            if install_loc:
+                cand_exe = Path(install_loc) / "app" / "resources" / "codex.exe"
+                if cand_exe.is_file():
+                    return str(cand_exe)
+        except Exception:  # noqa: BLE001
+            pass
     return shutil.which("codex")
 
 
