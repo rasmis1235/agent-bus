@@ -18,6 +18,7 @@ from typing import Any
 
 from agent_bus import __version__
 from agent_bus.store import AgentBusStore
+from agent_bus.utf8 import configure_utf8_stdio, json_dumps_utf8, utf8_subprocess_env
 
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
@@ -37,6 +38,9 @@ def _detect_git_branch(repo_dir: Path) -> str:
             ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=utf8_subprocess_env(),
             timeout=2,
         )
         if proc.returncode == 0:
@@ -445,10 +449,10 @@ class HybridStoreRouter:
                     return None
             req = urllib.request.Request(
                 f"http://{host}:{port}/api/tool/{tool_name}",
-                data=json.dumps(args).encode("utf-8"),
+                data=json_dumps_utf8(args).encode("utf-8"),
                 method="POST",
                 headers={
-                    "Content-Type": "application/json",
+                    "Content-Type": "application/json; charset=utf-8",
                     **({"Authorization": f"Bearer {token}"} if token else {}),
                 },
             )
@@ -715,16 +719,16 @@ class AgentBusMcpApp:
 
     def read_resource(self, uri: str) -> str:
         if uri == "agentbus://deliveries":
-            return json.dumps(self.call_tool("delivery_list", {"limit": 100}), indent=2)
+            return json_dumps_utf8(self.call_tool("delivery_list", {"limit": 100}), indent=2)
         if uri == "agentbus://briefing":
-            return json.dumps(self.call_tool("repo_briefing", {}), indent=2)
+            return json_dumps_utf8(self.call_tool("repo_briefing", {}), indent=2)
         if uri.startswith("agentbus://inbox/"):
             target = uri[len("agentbus://inbox/") :] or "all"
             if target == "all":
                 brief = self.call_tool("repo_briefing", {})
                 deliveries = self.call_tool("delivery_list", {"limit": 50})
-                return json.dumps({"briefing": brief, **deliveries}, indent=2)
-            return json.dumps(self.call_tool("message_inbox", {"agentId": target, "unreadOnly": True}), indent=2)
+                return json_dumps_utf8({"briefing": brief, **deliveries}, indent=2)
+            return json_dumps_utf8(self.call_tool("message_inbox", {"agentId": target, "unreadOnly": True}), indent=2)
         raise ValueError(f"Unknown resource URI: {uri}")
 
     def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -771,7 +775,7 @@ class AgentBusMcpApp:
                         f"{MCP_INSTRUCTIONS}\n\n"
                         f"Suggested first call:\n"
                         f"`agent_onboard(client=\"{cli_hint}\", workingOn=\"Describe your task\")`\n\n"
-                        f"Live repo snapshot:\n{json.dumps(brief, indent=2)}"
+                        f"Live repo snapshot:\n{json_dumps_utf8(brief, indent=2)}"
                     )
                     return {
                         "jsonrpc": "2.0",
@@ -837,7 +841,7 @@ class AgentBusMcpApp:
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
+                            "content": [{"type": "text", "text": json_dumps_utf8(result, indent=2)}],
                             "isError": False,
                         },
                     }
@@ -897,18 +901,14 @@ def _ensure_detached_daemon_async(repo_dir: Path) -> None:
 
 def serve_stdio(app: AgentBusMcpApp, *, push_poll_interval: float = 0.5) -> int:
     """Run MCP server over line-delimited JSON-RPC stdio with background resource/log push."""
+    configure_utf8_stdio(line_buffer_stdout=True)
     if app.router._store is None:
         _ensure_detached_daemon_async(app.router.repo_dir)
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(line_buffering=True, write_through=True)  # type: ignore[call-arg]
-        except Exception:  # noqa: BLE001
-            pass
     stdout_lock = threading.Lock()
     stop_event = threading.Event()
 
     def _emit(payload: dict[str, Any]) -> None:
-        line = json.dumps(payload) + "\n"
+        line = json_dumps_utf8(payload) + "\n"
         with stdout_lock:
             sys.stdout.write(line)
             sys.stdout.flush()

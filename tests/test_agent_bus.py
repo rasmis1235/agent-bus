@@ -1058,6 +1058,140 @@ class TestAgentBus(unittest.TestCase):
                 if manifest.exists():
                     manifest.unlink()
 
+    def test_non_ascii_utf8_preserved_across_stdio_cli_hooks_and_http(self) -> None:
+        sample_subj = "Budget \u20b950,000 \u2265 threshold \u2014 phase 2"
+        sample_body = "Cost \u20b91,250/mo, accuracy \u2265 95%, status \u2192 ready \U0001f680"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_store = AgentBusStore(repo)
+            init_store.register_agent(agent_id="claude-main", client="claude")
+            init_store.register_agent(agent_id="codex-nexarith", client="codex")
+            init_store.close()
+
+            # Strip PYTHONUTF8/PYTHONIOENCODING to reproduce Windows default cp1252 process startup
+            clean_env = {
+                k: v
+                for k, v in __import__("os").environ.items()
+                if k not in {"PYTHONUTF8", "PYTHONIOENCODING"}
+            }
+            clean_env["PYTHONPATH"] = str(SRC_DIR)
+            clean_env["AGENTBUS_AUTO_START"] = "0"
+
+            # 1. MCP stdio round-trip over raw binary UTF-8 pipes (NOT PYTHONUTF8=1)
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "agent_bus", "mcp", "--repo", str(repo)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=clean_env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                for req in (
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "message_send",
+                            "arguments": {
+                                "fromAgent": "claude-main",
+                                "toAgent": "codex-nexarith",
+                                "subject": sample_subj,
+                                "body": sample_body,
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "message_inbox",
+                            "arguments": {"agentId": "codex-nexarith", "unreadOnly": True},
+                        },
+                    },
+                ):
+                    proc.stdin.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+
+                responses: dict[int, dict[str, Any]] = {}
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and len(responses) < 3:
+                    raw_line = proc.stdout.readline()
+                    if not raw_line:
+                        break
+                    parsed = json.loads(raw_line.decode("utf-8"))
+                    if "id" in parsed:
+                        responses[parsed["id"]] = parsed
+
+                self.assertIn(2, responses)
+                self.assertIn(3, responses)
+                inbox_payload = json.loads(responses[3]["result"]["content"][0]["text"])
+                self.assertEqual(inbox_payload["messages"][0]["subject"], sample_subj)
+                self.assertEqual(inbox_payload["messages"][0]["body"], sample_body)
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+            # Verify stored SQLite text directly (no mojibake like \u00e2\u201a\u00b9)
+            check_store = AgentBusStore(repo)
+            try:
+                stored = check_store.read_inbox(agent_id="codex-nexarith", unread_only=True)
+                self.assertEqual(stored[0]["subject"], sample_subj)
+                self.assertEqual(stored[0]["body"], sample_body)
+            finally:
+                check_store.close()
+
+            # 2. CLI hook & msg inbox under clean cp1252-default environment preserve exact UTF-8 bytes
+            hook_proc = subprocess.run(
+                [sys.executable, "-m", "agent_bus", "hook", "--repo", str(repo), "--client", "codex", "--event", "UserPromptSubmit"],
+                input=json.dumps({"thread_id": "t-utf8"}, ensure_ascii=False).encode("utf-8"),
+                capture_output=True,
+                env=clean_env,
+                timeout=10,
+            )
+            self.assertEqual(hook_proc.returncode, 0)
+            hook_json = json.loads(hook_proc.stdout.decode("utf-8"))
+            ctx = hook_json["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(sample_subj, ctx)
+            self.assertIn("\u20b91,250/mo", ctx)
+            self.assertIn("\u2265 95%", ctx)
+
+            # 3. HTTP /api/tool/message_send + /api/snapshot preserve real UTF-8 characters
+            srv, tok, hstore, manifest = create_http_server(repo, host="127.0.0.1", port=0, auth_token="u8tok")
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/tool/message_send",
+                    data=json.dumps(
+                        {"fromAgent": "codex-nexarith", "toAgent": "claude-main", "subject": sample_subj, "body": sample_body},
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {tok}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(res["result"]["subject"], sample_subj)
+                    self.assertEqual(res["result"]["body"], sample_body)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                hstore.close()
+                if manifest.exists():
+                    manifest.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

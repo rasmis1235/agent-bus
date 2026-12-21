@@ -20,6 +20,7 @@ from agent_bus.service import (
     start_detached_daemon as start_daemon_background,
 )
 from agent_bus.store import AgentBusStore
+from agent_bus.utf8 import UTF8_ENV_VARS, json_dumps_utf8
 
 AGENTS_RULES = """# Multi-Agent Collaboration Rules (AgentBus)
 
@@ -117,7 +118,7 @@ def _merge_antigravity_hooks(hooks_path: Path, repo_dir: Path) -> bool:
         "Stop": [{"type": "command", "command": _format_hook_cmd(repo_dir, "antigravity", "Stop"), "timeout": 10}],
     }
     hooks_path.parent.mkdir(parents=True, exist_ok=True)
-    hooks_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    hooks_path.write_text(json_dumps_utf8(data, indent=2) + "\n", encoding="utf-8")
     return True
 
 
@@ -160,7 +161,7 @@ def _merge_codex_or_claude_hooks(
         )
 
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    cfg_path.write_text(json_dumps_utf8(data, indent=2) + "\n", encoding="utf-8")
     return True
 
 
@@ -224,7 +225,7 @@ def _merge_json_mcp(config_path: Path, server_entry: dict[str, Any], *, root_key
     if not isinstance(servers, dict):
         return False
     servers["agent-bus"] = server_entry
-    config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    config_path.write_text(json_dumps_utf8(data, indent=2) + "\n", encoding="utf-8")
     return True
 
 
@@ -251,8 +252,15 @@ def _merge_codex_toml(config_path: Path, command: str, args: list[str]) -> bool:
 
     cleaned = "\n".join(kept_lines).rstrip()
     cmd_escaped = command.replace("'", "''")
-    args_json = json.dumps(args)
-    block = f"\n\n[mcp_servers.agent-bus]\ncommand = '{cmd_escaped}'\nargs = {args_json}\n"
+    args_json = json_dumps_utf8(args)
+    env_lines = "\n".join(f'  {k} = "{v}"' for k, v in UTF8_ENV_VARS.items())
+    block = (
+        f"\n\n[mcp_servers.agent-bus]\n"
+        f"command = '{cmd_escaped}'\n"
+        f"args = {args_json}\n\n"
+        f"  [mcp_servers.agent-bus.env]\n"
+        f"{env_lines}\n"
+    )
     config_path.write_text((cleaned + block) if cleaned else block.lstrip(), encoding="utf-8")
     return True
 
@@ -261,7 +269,11 @@ def configure_local_clients(repo_dir: Path, *, home_dir: Path | None = None) -> 
     """Detect and wire agent-bus MCP entries into installed local AI tools."""
     home = (home_dir or Path.home()).resolve()
     cmd, base_args = resolve_mcp_command()
-    mcp_entry = {"command": cmd, "args": [*base_args, "mcp", "--repo", str(repo_dir)]}
+    mcp_entry: dict[str, Any] = {
+        "command": cmd,
+        "args": [*base_args, "mcp", "--repo", str(repo_dir)],
+        "env": dict(UTF8_ENV_VARS),
+    }
 
     configured: list[str] = []
 
@@ -344,7 +356,7 @@ def build_universal_connect_info(repo_dir: Path, *, port: int = 47320) -> dict[s
         "stdioMcp": {"command": cmd, "args": args},
         "mcpServersJson": {"mcpServers": {"agent-bus": {"command": cmd, "args": args}}},
         "vscodeMcpJson": {"servers": {"agent-bus": {"type": "stdio", "command": cmd, "args": args}}},
-        "codexToml": f"[mcp_servers.agent-bus]\ncommand = '{cmd}'\nargs = {json.dumps(args)}",
+        "codexToml": f"[mcp_servers.agent-bus]\ncommand = '{cmd}'\nargs = {json_dumps_utf8(args)}",
         "streamableHttp": {
             "url": f"{http_base}/mcp",
             "guideUrl": f"{http_base}/guide",

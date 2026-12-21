@@ -25,6 +25,7 @@ from agent_bus.service import (
 )
 from agent_bus.setup_wizard import build_universal_connect_info, run_auto_setup, start_daemon_background
 from agent_bus.store import AgentBusStore
+from agent_bus.utf8 import configure_utf8_stdio, json_dumps_utf8, utf8_subprocess_env
 
 AGENTS_MD_TEMPLATE = """# Multi-Agent Collaboration Rules (AgentBus)
 
@@ -111,10 +112,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
         },
     }
     clients_path = repo_dir / ".agentbus" / "client-configs.json"
-    clients_path.write_text(json.dumps(clients_cfg, indent=2) + "\n", encoding="utf-8")
+    clients_path.write_text(json_dumps_utf8(clients_cfg, indent=2) + "\n", encoding="utf-8")
 
     print(
-        json.dumps(
+        json_dumps_utf8(
             {
                 "ok": True,
                 "repo": str(repo_dir),
@@ -138,7 +139,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         auth_token=args.auth_token,
         open_browser=args.open,
     )
-    print(json.dumps(result, indent=2))
+    print(json_dumps_utf8(result, indent=2))
     return 0
 
 
@@ -155,7 +156,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         if args.open:
             webbrowser.open(f"{url}/")
         print(
-            json.dumps(
+            json_dumps_utf8(
                 {
                     "ok": True,
                     "detached": True,
@@ -222,7 +223,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     router = HybridStoreRouter(repo_dir)
     try:
         briefing = router.dispatch("repo_briefing", {"agentId": args.agent or ""})
-        print(json.dumps(briefing, indent=2))
+        print(json_dumps_utf8(briefing, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -274,7 +275,7 @@ def _cmd_task(args: argparse.Namespace) -> int:
                 "task_list",
                 {"status": args.status or "", "assignedTo": args.to or ""},
             )
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -301,7 +302,7 @@ def _cmd_msg(args: argparse.Namespace) -> int:
                 "message_inbox",
                 {"agentId": args.agent, "unreadOnly": not args.all},
             )
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -327,7 +328,7 @@ def _cmd_paths(args: argparse.Namespace) -> int:
             res = router.dispatch("paths_release", {"agentId": args.agent, "paths": args.paths or []})
         else:
             res = router.dispatch("paths_check", {"paths": args.paths, "requester": args.agent or ""})
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -344,10 +345,15 @@ def _split_cmd(raw: str) -> list[str]:
 
 def _run_cli_subprocess(cmd_str: str, repo_dir: Path, prompt_text: str) -> subprocess.CompletedProcess[str]:
     full_cmd = _split_cmd(cmd_str)
+    env = utf8_subprocess_env()
     if "{prompt}" in full_cmd:
         cmd_exec = [prompt_text if tok == "{prompt}" else tok for tok in full_cmd]
-        return subprocess.run(cmd_exec, cwd=repo_dir, text=True, capture_output=True)
-    return subprocess.run(full_cmd, cwd=repo_dir, input=prompt_text, text=True, capture_output=True)
+        return subprocess.run(
+            cmd_exec, cwd=repo_dir, text=True, encoding="utf-8", errors="replace", env=env, capture_output=True
+        )
+    return subprocess.run(
+        full_cmd, cwd=repo_dir, input=prompt_text, text=True, encoding="utf-8", errors="replace", env=env, capture_output=True
+    )
 
 
 def _cmd_checkpoint(args: argparse.Namespace) -> int:
@@ -369,7 +375,7 @@ def _cmd_checkpoint(args: argparse.Namespace) -> int:
                 "notes": args.notes or "",
             },
         )
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -397,7 +403,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
                 "notes": args.notes or "",
             },
         )
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -409,7 +415,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     router = HybridStoreRouter(repo_dir)
     try:
         res = router.dispatch("task_resume", {"taskId": args.task_id, "agentId": args.agent})
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -437,7 +443,7 @@ def _cmd_relay(args: argparse.Namespace) -> int:
             f"[AgentBus Live Context for {agent_id} on {repo_dir.name}]\n"
             f"Active Agents: {len(briefing['agents'])} | Path Claims: {len(briefing['pathClaims'])} | "
             f"Open Tasks: {len(briefing['activeTasks'])} | Unread Inbox: {len(briefing['myUnreadInbox'])}\n"
-            f"{json.dumps(briefing, indent=2)}\n\n"
+            f"{json_dumps_utf8(briefing, indent=2)}\n\n"
             f"[Task Prompt]\n{args.prompt}\n"
         )
         proc = _run_cli_subprocess(args.cmd, repo_dir, context_block)
@@ -535,7 +541,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                 watched_task = next((t for t in all_tasks if t.get("taskId") == args.task_id), None)
                 if matching_msgs or (watched_task and watched_task.get("status") in target_statuses):
                     print(
-                        json.dumps(
+                        json_dumps_utf8(
                             {
                                 "event": "task_update_or_reply",
                                 "task": watched_task,
@@ -546,14 +552,14 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                     )
                     return 0
             elif inbox:
-                print(json.dumps({"event": "inbox_message", "messages": inbox}, indent=2))
+                print(json_dumps_utf8({"event": "inbox_message", "messages": inbox}, indent=2))
                 return 0
         finally:
             if router._store is not None:
                 router._store.close()
 
         if time.monotonic() >= deadline:
-            print(json.dumps({"event": "timeout", "agentId": args.agent, "taskId": args.task_id or ""}))
+            print(json_dumps_utf8({"event": "timeout", "agentId": args.agent, "taskId": args.task_id or ""}))
             return 124
         time.sleep(interval)
 
@@ -572,7 +578,7 @@ def _cmd_subscribe(args: argparse.Namespace) -> int:
                 "enabled": not args.disable,
             },
         )
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -601,9 +607,9 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     to_raw = str(ev.get("toAgent") or "")
                     targets = {t.strip() for t in to_raw.split(",") if t.strip()}
                     if ev.get("fromAgent") != args.agent and (args.all or args.agent in targets or "all" in targets):
-                        print(json.dumps({"autoPing": ev}), flush=True)
+                        print(json_dumps_utf8({"autoPing": ev}), flush=True)
                         if args.on_event_cmd:
-                            _run_cli_subprocess(args.on_event_cmd, repo_dir, json.dumps(ev))
+                            _run_cli_subprocess(args.on_event_cmd, repo_dir, json_dumps_utf8(ev))
             finally:
                 store.close()
             time.sleep(max(0.2, float(args.interval)))
@@ -631,7 +637,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
             raw_stdin=raw_stdin,
             agent_id=args.agent or "",
         )
-        print(json.dumps(out))
+        print(json_dumps_utf8(out))
     except Exception:  # noqa: BLE001
         print("{}")
     return 0
@@ -661,7 +667,7 @@ def _cmd_bind(args: argparse.Namespace) -> int:
     if args.strict:
         updates["strictWake"] = True
     data = update_runtime(repo_dir, args.client, updates)
-    print(json.dumps({"ok": True, "client": args.client, "binding": data.get(args.client, {})}, indent=2))
+    print(json_dumps_utf8({"ok": True, "client": args.client, "binding": data.get(args.client, {})}, indent=2))
     return 0
 
 
@@ -673,7 +679,7 @@ def _cmd_deliveries(args: argparse.Namespace) -> int:
             "delivery_list",
             {"targetAgent": args.agent or "", "status": args.status or "", "limit": args.limit},
         )
-        print(json.dumps(res, indent=2))
+        print(json_dumps_utf8(res, indent=2))
     finally:
         if router._store is not None:
             router._store.close()
@@ -693,7 +699,7 @@ def _cmd_service(args: argparse.Namespace) -> int:
         res = stop_daemon(repo_dir)
     else:
         res = service_status(repo_dir)
-    print(json.dumps(res, indent=2))
+    print(json_dumps_utf8(res, indent=2))
     return 0
 
 
@@ -703,15 +709,15 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if fmt == "prompt":
         print(info["universalPrompt"])
     elif fmt == "mcp":
-        print(json.dumps(info["mcpServersJson"], indent=2))
+        print(json_dumps_utf8(info["mcpServersJson"], indent=2))
     elif fmt == "vscode":
-        print(json.dumps(info["vscodeMcpJson"], indent=2))
+        print(json_dumps_utf8(info["vscodeMcpJson"], indent=2))
     elif fmt == "codex":
         print(info["codexToml"])
     elif fmt == "http":
-        print(json.dumps(info["streamableHttp"], indent=2))
+        print(json_dumps_utf8(info["streamableHttp"], indent=2))
     else:
-        print(json.dumps(info, indent=2))
+        print(json_dumps_utf8(info, indent=2))
     return 0
 
 
@@ -948,6 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

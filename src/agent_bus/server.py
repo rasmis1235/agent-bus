@@ -18,6 +18,7 @@ from agent_bus.dashboard import render_dashboard_html
 from agent_bus.mcp_app import AgentBusMcpApp, HybridStoreRouter, MCP_INSTRUCTIONS, TOOLS
 from agent_bus.notify import deliver_due_message, sanitized_runtime_view
 from agent_bus.store import AgentBusStore
+from agent_bus.utf8 import decode_bytes_utf8, json_dumps_utf8
 
 DEFAULT_PORT_START = 47320
 DEFAULT_PORT_END = 47350
@@ -35,7 +36,7 @@ def write_daemon_manifest(repo_dir: Path, *, host: str, port: int, token: str) -
         "version": __version__,
         "startedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    manifest_path.write_text(json_dumps_utf8(payload, indent=2), encoding="utf-8")
     return manifest_path
 
 
@@ -142,7 +143,7 @@ def create_http_server(
                                     "fromAgent": ev.get("fromAgent") or "unknown",
                                     "taskId": ev.get("taskId") or "",
                                     "subject": f"[AUTO-PING] Task {ev.get('taskId') or ''} -> {ev_type.split('.', 1)[1]}: {ev_payload.get('title') or ''}".strip(),
-                                    "body": json.dumps(ev_payload),
+                                    "body": json_dumps_utf8(ev_payload),
                                     "attemptCount": 1,
                                 }
                                 threading.Thread(
@@ -162,7 +163,7 @@ def create_http_server(
             return
 
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload).encode("utf-8")
+            body = json_dumps_utf8(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -184,7 +185,8 @@ def create_http_server(
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            parsed = json.loads(raw.decode("utf-8"))
+            text = decode_bytes_utf8(raw, content_type=self.headers.get("Content-Type") or "")
+            parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 raise ValueError("JSON body must be an object")
             return parsed
@@ -309,7 +311,7 @@ def create_http_server(
                                     "method": "notifications/resources/updated",
                                     "params": {"uri": "agentbus://inbox/all", "event": ev},
                                 }
-                                self.wfile.write(f"event: message\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                                self.wfile.write(f"event: message\ndata: {json_dumps_utf8(payload)}\n\n".encode("utf-8"))
                             self.wfile.flush()
                         with store._event_cv:
                             store._event_cv.wait(timeout=1.0)
@@ -372,7 +374,7 @@ def create_http_server(
                         if evs:
                             for ev in evs:
                                 seq = max(seq, int(ev["seq"]))
-                                chunk = f"id: {seq}\nevent: {ev['eventType']}\ndata: {json.dumps(ev)}\n\n"
+                                chunk = f"id: {seq}\nevent: {ev['eventType']}\ndata: {json_dumps_utf8(ev)}\n\n"
                                 self.wfile.write(chunk.encode("utf-8"))
                             self.wfile.flush()
                         with store._event_cv:

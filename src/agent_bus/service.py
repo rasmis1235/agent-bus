@@ -17,6 +17,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from agent_bus.utf8 import UTF8_ENV_VARS, utf8_subprocess_env
+
 
 def _repo_slug(repo_dir: Path) -> str:
     resolved = str(Path(repo_dir).resolve())
@@ -26,7 +28,7 @@ def _repo_slug(repo_dir: Path) -> str:
 
 
 def resolve_python_background_executable() -> tuple[str, list[str]]:
-    """Return a windowless background runner (`pythonw.exe` on Windows, else `sys.executable`)."""
+    """Return a windowless background runner (`pythonw.exe` on Windows, else `sys.executable`) in UTF-8 mode."""
     exe = Path(sys.executable).resolve()
     if os.name == "nt":
         for cand in (
@@ -34,8 +36,8 @@ def resolve_python_background_executable() -> tuple[str, list[str]]:
             Path(sys.prefix) / "pythonw.exe",
         ):
             if cand.is_file():
-                return str(cand), ["-m", "agent_bus"]
-    return str(exe), ["-m", "agent_bus"]
+                return str(cand), ["-X", "utf8", "-m", "agent_bus"]
+    return str(exe), ["-X", "utf8", "-m", "agent_bus"]
 
 
 def resolve_agent_bus_cli() -> tuple[str, list[str]]:
@@ -128,6 +130,7 @@ def start_detached_daemon(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=utf8_subprocess_env(),
                 creationflags=breakaway | new_group | detached | no_win,
             )
             spawned = True
@@ -233,6 +236,7 @@ def install_autostart_service(
             "Label": label,
             "ProgramArguments": [runner, *serve_args],
             "WorkingDirectory": str(resolved),
+            "EnvironmentVariables": dict(UTF8_ENV_VARS),
             "RunAtLoad": True,
             "KeepAlive": True,
         }
@@ -263,6 +267,8 @@ def install_autostart_service(
         "After=network.target\n\n"
         "[Service]\n"
         f"WorkingDirectory={resolved}\n"
+        f"Environment=PYTHONUTF8=1\n"
+        f"Environment=PYTHONIOENCODING=utf-8\n"
         f"ExecStart={exec_line}\n"
         "Restart=always\n"
         "RestartSec=3\n\n"

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bus.store import AgentBusStore
+from agent_bus.utf8 import json_dumps_utf8, utf8_subprocess_env
 
 RUNTIME_FILE = "runtime.json"
 HOOK_SEEN_FILE = "hook_seen.json"
@@ -186,6 +187,8 @@ def find_codex_binary() -> str | None:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
             )
             install_loc = ps.stdout.strip()
@@ -379,6 +382,9 @@ def _wake_codex_thread(repo_dir: Path, delivery: dict[str, Any], runtime: dict[s
             cwd=repo_dir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=utf8_subprocess_env(),
             timeout=15,
         )
         if proc.returncode == 0:
@@ -392,10 +398,10 @@ def _wake_codex_thread(repo_dir: Path, delivery: dict[str, Any], runtime: dict[s
 def _agy_rpc(ls_addr: str, csrf: str, method: str, body: dict[str, Any]) -> dict[str, Any]:
     req = urllib.request.Request(
         f"http://{ls_addr}/product.v1.ConversationService/{method}",
-        data=json.dumps(body).encode("utf-8"),
+        data=json_dumps_utf8(body).encode("utf-8"),
         method="POST",
         headers={
-            "Content-Type": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
             "Connect-Protocol-Version": "1",
             "x-antigravity-csrf-token": csrf,
         },
@@ -476,6 +482,9 @@ def _wake_claude_session(repo_dir: Path, delivery: dict[str, Any], runtime: dict
             cwd=repo_dir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=utf8_subprocess_env(),
             timeout=30,
         )
         if proc.returncode == 0:
@@ -493,7 +502,7 @@ def _send_webhook(repo_dir: Path, url: str, delivery: dict[str, Any]) -> tuple[b
         status_part = subj.split(" -> ", 1)[1].split(":", 1)[0].strip()
         if status_part:
             inferred_type = f"task.{status_part}"
-    body = json.dumps(
+    body = json_dumps_utf8(
         {
             "repo": str(repo_dir),
             "deliveryId": delivery["deliveryId"],
@@ -517,7 +526,7 @@ def _send_webhook(repo_dir: Path, url: str, delivery: dict[str, Any]) -> tuple[b
         url,
         data=body,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json; charset=utf-8"},
     )
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -540,11 +549,16 @@ def _run_cli_trigger(repo_dir: Path, cli_cmd: str, delivery: dict[str, Any]) -> 
     )
     try:
         tokens = _split_cmd(cli_cmd)
+        env = utf8_subprocess_env()
         if "{prompt}" in tokens:
             exec_tokens = [prompt_msg if t == "{prompt}" else t for t in tokens]
-            proc = subprocess.run(exec_tokens, cwd=repo_dir, text=True, capture_output=True, timeout=120)
+            proc = subprocess.run(
+                exec_tokens, cwd=repo_dir, text=True, encoding="utf-8", errors="replace", env=env, capture_output=True, timeout=120
+            )
         else:
-            proc = subprocess.run(tokens, cwd=repo_dir, input=prompt_msg, text=True, capture_output=True, timeout=120)
+            proc = subprocess.run(
+                tokens, cwd=repo_dir, input=prompt_msg, text=True, encoding="utf-8", errors="replace", env=env, capture_output=True, timeout=120
+            )
         if proc.returncode == 0:
             return True, f"cli exit=0 ({proc.stdout.strip()[:120]})", ""
         err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
